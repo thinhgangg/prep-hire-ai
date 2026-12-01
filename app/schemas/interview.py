@@ -189,6 +189,8 @@ class InterviewReviewRequest(BaseModel):
         pattern="^(pending|shortlisted|interview_next|hired|rejected)$",
     )
     hr_notes: str | None = Field(default=None, max_length=5000)
+    override_score: float | None = Field(default=None, ge=0.0, le=100.0)
+    override_reason: str | None = Field(default=None, max_length=2000)
 
 
 class InterviewReviewResponse(BaseModel):
@@ -197,6 +199,8 @@ class InterviewReviewResponse(BaseModel):
     shortlisted: bool = False
     decision: str = "pending"
     hr_notes: str | None = None
+    override_score: float | None = None
+    override_reason: str | None = None
     reviewed_by_user_id: int | None = None
     reviewed_by_email: str | None = None
     updated_at: datetime | None = None
@@ -210,6 +214,8 @@ class InterviewSessionResponse(BaseModel):
     status: str
     language: str
     max_questions: int
+    interview_time_limit_sec: int = 120
+    gaze_tracking_enabled: bool = True
     current_stage: str
     allow_external_ai: bool
     research_consent: bool

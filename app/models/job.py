@@ -1,6 +1,6 @@
 import enum
 
-from sqlalchemy import Column, Date, DateTime, Enum, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, Date, DateTime, Enum, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import relationship
 
 from app.db.base_class import Base
@@ -49,6 +49,11 @@ class Job(Base):
     posted_at = Column(DateTime(timezone=True), nullable=True)
     scraped_at = Column(DateTime(timezone=True), nullable=False)
     status = Column(Enum(JobStatus, name="job_status", create_type=False), nullable=False)
+    created_by_user_id = Column(Integer, nullable=True, index=True)
+    interview_max_questions = Column(Integer, nullable=False, default=8)
+    interview_time_limit_sec = Column(Integer, nullable=False, default=120)
+    gaze_tracking_enabled = Column(Boolean, nullable=False, default=True)
+    max_attempts = Column(Integer, nullable=False, default=0)
 
     company = relationship("Company", back_populates="jobs")
     job_skills = relationship("JobSkill", back_populates="job", cascade="all, delete-orphan")

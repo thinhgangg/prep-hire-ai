@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import relationship
 
 from app.db.base_class import Base
@@ -20,6 +20,8 @@ class InterviewReview(Base):
     shortlisted = Column(Boolean, nullable=False, default=False, index=True)
     decision = Column(String(30), nullable=False, default="pending", index=True)
     hr_notes = Column(Text, nullable=True)
+    override_score = Column(Float, nullable=True)
+    override_reason = Column(Text, nullable=True)
     reviewed_by_user_id = Column(Integer, nullable=True)
     reviewed_by_email = Column(String(255), nullable=True)
     created_at = Column(

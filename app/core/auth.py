@@ -9,7 +9,7 @@ from fastapi import Depends, Header, HTTPException, status
 
 from app.core.config import settings
 
-STAFF_ROLES = {"ADMIN", "RECRUITER"}
+STAFF_ROLES = {"ADMIN", "HR"}
 
 
 @dataclass(frozen=True)
@@ -26,8 +26,10 @@ class RequestActor:
 
 def _normalize_role(raw: Optional[str]) -> str:
     value = (raw or "").strip().upper()
-    if value in {"ADMIN", "RECRUITER", "CANDIDATE"}:
+    if value in {"ADMIN", "HR", "CANDIDATE"}:
         return value
+    if value == "RECRUITER":
+        return "HR"
     if value == "USER":
         return "CANDIDATE"
     return "CANDIDATE"

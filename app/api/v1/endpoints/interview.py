@@ -2,6 +2,7 @@ import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -71,8 +72,26 @@ def _ensure_gaze_and_review_tables(db: Session) -> None:
         if bind is not None:
             InterviewGazeReport.__table__.create(bind=bind, checkfirst=True)
             InterviewReview.__table__.create(bind=bind, checkfirst=True)
+            db.execute(text("ALTER TABLE interview_reviews ADD COLUMN IF NOT EXISTS override_score DOUBLE PRECISION"))
+            db.execute(text("ALTER TABLE interview_reviews ADD COLUMN IF NOT EXISTS override_reason TEXT"))
+            db.commit()
     except Exception:
-        pass
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
+def _assert_hr_session_job_access(db: Session, session, actor: RequestActor) -> None:
+    if actor.role.upper() == "HR" and actor.user_id is not None and getattr(session, "source_job_id", None):
+        from app.models.job import Job
+
+        job = db.query(Job).filter(Job.job_id == session.source_job_id).first()
+        if job and getattr(job, "created_by_user_id", None) is not None and job.created_by_user_id != actor.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bạn chỉ được xem phiên phỏng vấn thuộc tin tuyển dụng của mình.",
+            )
 
 
 def _load_reviews_map(db: Session, session_ids: list[str]) -> dict[str, InterviewReview]:
@@ -111,6 +130,8 @@ def _review_response(review, session_id: str) -> InterviewReviewResponse | None:
         shortlisted=bool(getattr(review, "shortlisted", False)),
         decision=str(getattr(review, "decision", "pending") or "pending"),
         hr_notes=getattr(review, "hr_notes", None),
+        override_score=getattr(review, "override_score", None),
+        override_reason=getattr(review, "override_reason", None),
         reviewed_by_user_id=getattr(review, "reviewed_by_user_id", None),
         reviewed_by_email=getattr(review, "reviewed_by_email", None),
         updated_at=getattr(review, "updated_at", None),
@@ -151,6 +172,7 @@ def _session_response(
     include_candidates: bool = True,
     review=None,
     user=None,
+    job=None,
 ) -> InterviewSessionResponse:
     turns = []
     for turn in session.turns:
@@ -255,6 +277,8 @@ def _session_response(
         status=session.status,
         language=session.language,
         max_questions=session.max_questions,
+        interview_time_limit_sec=(getattr(job, "interview_time_limit_sec", None) or 120) if job else 120,
+        gaze_tracking_enabled=bool(getattr(job, "gaze_tracking_enabled", True)) if job else True,
         current_stage=session.current_stage,
         allow_external_ai=session.allow_external_ai,
         research_consent=session.research_consent,
@@ -380,6 +404,7 @@ async def create_session_from_upload(
         )
 
     final_jd_text = ""
+    job_row = None
     resolved_job_title = (job_title or "").strip() or None
     resolved_job_company = (job_company or "").strip() or None
     if jd_file and jd_file.filename:
@@ -398,6 +423,36 @@ async def create_session_from_upload(
             resolved_job_title = job_row.title
             if job_row.company:
                 resolved_job_company = job_row.company.name
+            if getattr(job_row, "interview_max_questions", None):
+                max_questions = int(job_row.interview_max_questions)
+            if actor.role.upper() == "CANDIDATE" and bound_uid:
+                existing_active = (
+                    db.query(InterviewSession)
+                    .filter(
+                        InterviewSession.user_id == bound_uid,
+                        InterviewSession.source_job_id == job_id,
+                        InterviewSession.status == "active",
+                    )
+                    .order_by(InterviewSession.created_at.desc())
+                    .first()
+                )
+                if existing_active:
+                    return _session_response(existing_active, job=job_row)
+                max_att = int(getattr(job_row, "max_attempts", 0) or 0)
+                if max_att > 0:
+                    attempt_count = (
+                        db.query(InterviewSession)
+                        .filter(
+                            InterviewSession.user_id == bound_uid,
+                            InterviewSession.source_job_id == job_id,
+                        )
+                        .count()
+                    )
+                    if attempt_count >= max_att:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail=f"Bạn đã sử dụng hết số lượt phỏng vấn cho phép ({attempt_count}/{max_att}) cho vị trí này.",
+                        )
 
     if not final_jd_text or len(final_jd_text) < 30:
         raise HTTPException(
@@ -427,7 +482,7 @@ async def create_session_from_upload(
             status_code=500, detail=f"Lỗi khởi tạo phiên phỏng vấn: {exc}"
         ) from exc
 
-    return _session_response(session)
+    return _session_response(session, job=job_row)
 
 
 @router.post(
@@ -555,10 +610,22 @@ def create_synthetic_interview_session(
 @router.get("/sessions", response_model=list[InterviewSessionResponse])
 def list_all_sessions(
     limit: int = 100,
-    _: RequestActor = Depends(require_staff),
+    actor: RequestActor = Depends(require_staff),
     db: Session = Depends(get_db),
 ) -> list[InterviewSessionResponse]:
     sessions = InterviewSessionService.list_all(db, limit=limit)
+    if actor.role.upper() == "HR" and actor.user_id is not None:
+        from app.models.job import Job
+
+        owned_job_ids = {
+            row[0]
+            for row in db.query(Job.job_id)
+            .filter(Job.created_by_user_id == actor.user_id)
+            .all()
+        }
+        sessions = [
+            s for s in sessions if getattr(s, "source_job_id", None) in owned_job_ids
+        ]
     reviews_map = _load_reviews_map(db, [s.session_id for s in sessions])
     users_map = _load_users_map(db, [getattr(s, "user_id", None) for s in sessions])
     return [
@@ -608,13 +675,20 @@ def get_interview_session(
     if not session:
         raise HTTPException(status_code=404, detail="Interview session not found")
     assert_session_access(session, actor)
+    _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
     reviews_map = _load_reviews_map(db, [session.session_id])
     users_map = _load_users_map(db, [getattr(session, "user_id", None)])
+    job_obj = None
+    if getattr(session, "source_job_id", None):
+        from app.models.job import Job
+
+        job_obj = db.query(Job).filter(Job.job_id == session.source_job_id).first()
     return _session_response(
         session,
         review=reviews_map.get(session.session_id),
         user=users_map.get(getattr(session, "user_id", None)),
+        job=job_obj,
     )
 
 
@@ -813,6 +887,7 @@ def upsert_session_review(
     session = InterviewSessionService.get(db, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Interview session not found")
+    _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
 
     now = datetime.now(timezone.utc)
@@ -846,6 +921,10 @@ def upsert_session_review(
 
         if payload.hr_notes is not None:
             review.hr_notes = payload.hr_notes.strip() or None
+        if "override_score" in payload.model_fields_set:
+            review.override_score = payload.override_score
+        if payload.override_reason is not None:
+            review.override_reason = payload.override_reason.strip() or None
 
         review.reviewed_by_user_id = actor.user_id
         review.reviewed_by_email = actor.email or None
