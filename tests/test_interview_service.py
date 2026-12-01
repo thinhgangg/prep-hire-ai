@@ -441,6 +441,33 @@ class InterviewSessionServiceTests(unittest.TestCase):
         self.assertEqual(summary.status, "final")
         self.assertIn("overall_readiness", summary.competency_scores_json)
 
+    def test_score_answer_rejects_asr_hallucination_and_off_topic(self) -> None:
+        from app.services.interview_model_service import InterviewModelService
+
+        hallucination_scores, hallucination_ver = InterviewModelService.score_answer(
+            "JD: AI Engineer Intern",
+            "Bạn có thể giải thích khái niệm Machine Learning cho người không chuyên?",
+            "Hãy subscribe cho kênh La La School Để không bỏ lỡ những video hấp dẫn",
+            "introduction",
+            "communication",
+            required_signals=["sử dụng ngôn ngữ đơn giản", "ví dụ cụ thể"],
+        )
+        self.assertEqual(hallucination_ver, "non_answer_hallucination")
+        self.assertTrue(all(v == 1.0 for v in hallucination_scores.values()))
+
+        off_topic_scores, off_topic_ver = InterviewModelService.score_answer(
+            "JD: AI Engineer Intern",
+            "Trong dự án NextStep AI bạn dùng mô hình ML hoặc NLP nào?",
+            "Hôm nay trời nắng đẹp tôi đi ăn cơm sườn với bạn",
+            "cv_evidence",
+            "experience_evidence",
+            required_signals=["Chi tiết mô hình ML hoặc NLP được sử dụng"],
+        )
+        self.assertEqual(off_topic_ver, "off_topic_fallback")
+        self.assertEqual(off_topic_scores["answer_relevance"], 1.0)
+        self.assertEqual(off_topic_scores["expected_signal_coverage"], 1.0)
+        self.assertLessEqual(off_topic_scores["clarity_conciseness"], 1.2)
+
 
 if __name__ == "__main__":
     unittest.main()

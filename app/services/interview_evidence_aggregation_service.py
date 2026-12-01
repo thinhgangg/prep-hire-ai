@@ -9,7 +9,11 @@ from sqlalchemy.orm import Session
 
 from app.models.interview_evidence_summary import InterviewEvidenceSummary
 from app.models.interview_session import InterviewSession
-from app.services.interview_model_service import is_non_answer
+from app.services.interview_model_service import (
+    assess_answer_relevance,
+    is_asr_hallucination,
+    is_non_answer,
+)
 
 
 AGGREGATOR_VERSION = "interview-evidence-v1"
@@ -84,12 +88,42 @@ OVERALL_WEIGHTS = {
 
 class InterviewEvidenceAggregator:
     @staticmethod
-    def _valid_scores(turn: Any) -> tuple[dict[str, float], set[str]] | None:
+    def _turn_signals(turn: Any) -> tuple[str | None, list[str]]:
+        expected = getattr(turn, "expected_signal", None)
+        for cand in getattr(turn, "question_candidates_json", None) or []:
+            if isinstance(cand, dict) and cand.get("selected"):
+                exp = cand.get("expected_signal") or expected
+                reqs = [str(x) for x in (cand.get("required_signals") or []) if str(x).strip()]
+                return exp, reqs
+        return expected, []
+
+    @classmethod
+    def _valid_scores(cls, turn: Any) -> tuple[dict[str, float], set[str]] | None:
         payload = turn.answer_scores_json or {}
         ans = (turn.answer_text or "").strip()
+        question_text = str(getattr(turn, "question_text", "") or "").strip()
+        expected_sig, req_sigs = cls._turn_signals(turn)
+        relevance = (
+            assess_answer_relevance(
+                question_text,
+                ans,
+                expected_signal=expected_sig,
+                required_signals=req_sigs,
+            )
+            if (ans and question_text)
+            else {"is_hallucination": is_asr_hallucination(ans), "is_off_topic": False}
+        )
 
-        # Trường hợp ứng viên không trả lời, bỏ qua hoặc câu trả lời không biết
-        if not ans or is_non_answer(ans) or payload.get("is_non_answer"):
+        # Trường hợp không trả lời, bỏ qua, ảo giác phụ đề ASR, hoặc câu trả lời hoàn toàn lạc đề
+        if (
+            not ans
+            or is_non_answer(ans)
+            or is_asr_hallucination(ans)
+            or payload.get("is_non_answer")
+            or payload.get("is_hallucination")
+            or payload.get("is_off_topic")
+            or relevance["is_off_topic"]
+        ):
             criteria = (
                 "answer_relevance",
                 "technical_correctness",
@@ -287,9 +321,29 @@ class InterviewEvidenceAggregator:
 
         for turn in all_turns:
             ans = (turn.answer_text or "").strip()
+            payload = turn.answer_scores_json or {}
+            expected_sig, req_sigs = cls._turn_signals(turn)
             if not ans:
                 unanswered_turns.append(turn.turn_index)
-            elif is_non_answer(ans) or (turn.answer_scores_json or {}).get("is_non_answer"):
+            elif (
+                is_non_answer(ans)
+                or is_asr_hallucination(ans)
+                or payload.get("is_non_answer")
+                or payload.get("is_hallucination")
+            ):
+                non_answer_turns.append(turn.turn_index)
+            elif (
+                payload.get("is_off_topic")
+                or (
+                    bool(str(getattr(turn, "question_text", "") or "").strip())
+                    and assess_answer_relevance(
+                        str(getattr(turn, "question_text", "") or ""),
+                        ans,
+                        expected_signal=expected_sig,
+                        required_signals=req_sigs,
+                    )["is_off_topic"]
+                )
+            ):
                 non_answer_turns.append(turn.turn_index)
             else:
                 valid_answered_turns.append(turn.turn_index)

@@ -756,6 +756,15 @@ class InterviewSessionService:
         )
 
     @staticmethod
+    def _selected_turn_signals(turn: InterviewTurn) -> tuple[str | None, list[str]]:
+        for candidate in turn.question_candidates_json or []:
+            if candidate.get("selected"):
+                exp = candidate.get("expected_signal") or turn.expected_signal
+                reqs = [str(x) for x in (candidate.get("required_signals") or []) if str(x).strip()]
+                return exp, reqs
+        return turn.expected_signal, []
+
+    @staticmethod
     def _score_turn_answer(
         session: InterviewSession,
         turn: InterviewTurn,
@@ -764,6 +773,7 @@ class InterviewSessionService:
     ) -> None:
         started_at = time.perf_counter()
         applicable = InterviewSessionService._applicable_criteria(turn)
+        expected_signal, required_signals = InterviewSessionService._selected_turn_signals(turn)
         context_text = AdaptiveQuestionEngine.model_context(
             session.cv_profile_json,
             session.job_profile_json,
@@ -778,13 +788,21 @@ class InterviewSessionService:
                 answer,
                 turn.stage,
                 turn.criterion,
+                expected_signal=expected_signal,
+                required_signals=required_signals,
             )
-            is_refusal = scorer_version == "non_answer_fallback"
+            is_refusal = scorer_version in {
+                "non_answer_fallback",
+                "non_answer_hallucination",
+            }
+            is_off_topic = scorer_version == "off_topic_fallback"
             turn.answer_scorer_version = scorer_version
             turn.answer_scores_json = {
                 "status": "success",
                 "scope": "turn_evidence_only",
                 "is_non_answer": is_refusal,
+                "is_off_topic": is_off_topic,
+                "is_hallucination": scorer_version == "non_answer_hallucination",
                 "scores": scores,
                 "applicable_criteria": applicable,
                 "applicable_scores": {
