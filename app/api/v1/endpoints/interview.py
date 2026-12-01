@@ -744,7 +744,9 @@ def submit_interview_answer(
     assert_session_access(existing, actor)
 
     try:
-        session = InterviewSessionService.submit_answer(db, session_id, payload.answer)
+        session = InterviewSessionService.submit_answer(
+            db, session_id, payload.answer, turn_index=payload.turn_index
+        )
     except ValueError as exc:
         db.rollback()
         status_code = 404 if "not found" in str(exc).lower() else 409

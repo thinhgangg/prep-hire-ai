@@ -441,6 +441,44 @@ class InterviewSessionServiceTests(unittest.TestCase):
         self.assertEqual(summary.status, "final")
         self.assertIn("overall_readiness", summary.competency_scores_json)
 
+    def test_skip_advances_without_saving_or_scoring_an_answer(self) -> None:
+        session = InterviewSession(
+            session_id="test-skip",
+            status="active",
+            language="vi",
+            max_questions=2,
+            current_turn_index=0,
+            current_stage="introduction",
+            allow_external_ai=False,
+            research_consent=False,
+            cv_text="Python backend developer with project experience.",
+            jd_text="Backend role requiring Python and API development.",
+            cv_profile_json=CV_PROFILE,
+            job_profile_json=JOB_PROFILE,
+        )
+        session.turns.append(InterviewSessionService.new_turn(session, 0))
+        self.db.add(session)
+        self.db.commit()
+
+        skipped = InterviewSessionService.submit_answer(
+            self.db, session.session_id, None, turn_index=0
+        )
+        self.assertEqual(skipped.current_turn_index, 1)
+        self.assertIsNone(skipped.turns[0].answer_text)
+        self.assertIsNone(skipped.turns[0].answer_scores_json)
+        self.assertIsNone(skipped.turns[0].answered_at)
+        self.assertEqual(InterviewSessionService.history(skipped), [])
+
+        with self.assertRaisesRegex(ValueError, "already changed"):
+            InterviewSessionService.submit_answer(self.db, session.session_id, None, turn_index=0)
+        with self.assertRaisesRegex(ValueError, "answer is empty"):
+            InterviewSessionService.submit_answer(self.db, session.session_id, " ", turn_index=1)
+        completed = InterviewSessionService.submit_answer(
+            self.db, session.session_id, None, turn_index=1
+        )
+        self.assertEqual(completed.status, "completed")
+        self.assertTrue(all(turn.answer_text is None for turn in completed.turns))
+
     def test_score_answer_rejects_asr_hallucination_and_off_topic(self) -> None:
         from app.services.interview_model_service import InterviewModelService
 
