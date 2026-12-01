@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from app.schemas.cv import ExtractedCvProfile, JobContext
 
@@ -79,7 +80,10 @@ class StoredInterviewOptionsResponse(BaseModel):
 
 
 class InterviewAnswerRequest(BaseModel):
-    answer: str = Field(..., min_length=2, max_length=10000)
+    answer: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)
+    ] | None
+    turn_index: int | None = Field(default=None, ge=0)
 
 
 class InterviewQuestionResponse(BaseModel):

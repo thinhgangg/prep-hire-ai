@@ -954,12 +954,21 @@ class InterviewSessionService:
         return query.with_for_update().first() if lock else query.first()
 
     @staticmethod
-    def submit_answer(db: Session, session_id: str, answer: str) -> InterviewSession:
+    def submit_answer(
+        db: Session, session_id: str, answer: str | None, *, turn_index: int | None = None
+    ) -> InterviewSession:
+        normalized = answer.strip() if answer is not None else None
+        if normalized == "":
+            raise ValueError("The interview answer is empty")
+        if normalized is None and turn_index is None:
+            raise ValueError("The question index is required when skipping")
         session = InterviewSessionService.get(db, session_id, lock=True)
         if not session:
             raise ValueError("Interview session not found")
         if session.status != "active":
             raise ValueError("Interview session is already completed")
+        if turn_index is not None and turn_index != session.current_turn_index:
+            raise ValueError("The interview question has already changed")
 
         current_turn = next(
             (turn for turn in session.turns if turn.turn_index == session.current_turn_index), None
@@ -967,17 +976,14 @@ class InterviewSessionService:
         if not current_turn or current_turn.answer_text is not None:
             raise ValueError("The current interview question cannot accept an answer")
 
-        history_before_answer = InterviewSessionService.history(session)
-        normalized = answer.strip()
-        current_turn.answer_text = normalized
-        current_turn.answer_word_count = len(normalized.split())
-        current_turn.answered_at = datetime.now(timezone.utc)
-        InterviewSessionService._score_turn_answer(
-            session,
-            current_turn,
-            normalized,
-            history_before_answer,
-        )
+        if normalized is not None:
+            history_before_answer = InterviewSessionService.history(session)
+            current_turn.answer_text = normalized
+            current_turn.answer_word_count = len(normalized.split())
+            current_turn.answered_at = datetime.now(timezone.utc)
+            InterviewSessionService._score_turn_answer(
+                session, current_turn, normalized, history_before_answer
+            )
         next_index = current_turn.turn_index + 1
 
         if next_index >= session.max_questions:
