@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import random
 from datetime import datetime, timezone
 from typing import Optional
 
 from google import genai
 from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.config import settings
 from app.models.job import Job
+from app.models.job_skill import JobSkill
+
+logger = logging.getLogger(__name__)
 
 
 class EmbeddingService:
@@ -46,9 +50,15 @@ class EmbeddingService:
         return [round(rng.uniform(-1, 1), 6) for _ in range(cls.EMBEDDING_DIMENSION)]
 
     @classmethod
-    def embed_text(cls, text_input: str, model: Optional[str] = None) -> list[float]:
+    def embed_text(
+        cls,
+        text_input: str,
+        model: Optional[str] = None,
+        *,
+        allow_fallback: bool = True,
+    ) -> list[float] | None:
         if not text_input or not text_input.strip():
-            return cls._fallback_embedding("empty")
+            return cls._fallback_embedding("empty") if allow_fallback else None
 
         selected_model = model or cls.DEFAULT_MODEL
         try:
@@ -64,7 +74,7 @@ class EmbeddingService:
 
             values = response.embeddings[0].values if response and response.embeddings else None
             if not values:
-                return cls._fallback_embedding(text_input)
+                return cls._fallback_embedding(text_input) if allow_fallback else None
 
             vector = [float(v) for v in values]
             if len(vector) > cls.EMBEDDING_DIMENSION:
@@ -72,8 +82,9 @@ class EmbeddingService:
             if len(vector) < cls.EMBEDDING_DIMENSION:
                 return vector + [0.0] * (cls.EMBEDDING_DIMENSION - len(vector))
             return vector
-        except Exception:
-            return cls._fallback_embedding(text_input)
+        except Exception as exc:
+            logger.warning("Embedding generation failed: %s", exc)
+            return cls._fallback_embedding(text_input) if allow_fallback else None
 
     @classmethod
     def _build_job_text(cls, job: Job) -> str:
@@ -107,7 +118,16 @@ class EmbeddingService:
         cls._ensure_embedding_table(db)
 
         selected_model = model or cls.DEFAULT_MODEL
-        jobs = db.query(Job).order_by(Job.scraped_at.desc()).limit(max(limit, 1)).all()
+        jobs = (
+            db.query(Job)
+            .options(
+                joinedload(Job.company),
+                selectinload(Job.job_skills).joinedload(JobSkill.skill),
+            )
+            .order_by(Job.scraped_at.desc())
+            .limit(max(limit, 1))
+            .all()
+        )
 
         processed = 0
         skipped = 0
@@ -134,45 +154,52 @@ class EmbeddingService:
                         continue
 
                 source_text = cls._build_job_text(job)
-                embedding_values = cls.embed_text(source_text, selected_model)
+                # Never persist random fallback vectors into pgvector search index
+                embedding_values = cls.embed_text(
+                    source_text, selected_model, allow_fallback=False
+                )
+                if embedding_values is None:
+                    failed += 1
+                    continue
                 embedding_literal = "[" + ",".join(str(v) for v in embedding_values) + "]"
 
-                db.execute(
-                    text(
-                        """
-                        INSERT INTO entity_embeddings (
-                            entity_type,
-                            entity_id,
-                            embedding,
-                            embedding_model,
-                            embedding_dimension,
-                            created_at
-                        ) VALUES (
-                            'job',
-                            :entity_id,
-                            CAST(:embedding AS vector),
-                            :embedding_model,
-                            :embedding_dimension,
-                            :created_at
-                        )
-                        ON CONFLICT (entity_type, entity_id, embedding_model)
-                        DO UPDATE SET
-                            embedding = EXCLUDED.embedding,
-                            embedding_dimension = EXCLUDED.embedding_dimension,
-                            created_at = EXCLUDED.created_at
-                        """
-                    ),
-                    {
-                        "entity_id": job.job_id,
-                        "embedding": embedding_literal,
-                        "embedding_model": selected_model,
-                        "embedding_dimension": cls.EMBEDDING_DIMENSION,
-                        "created_at": datetime.now(timezone.utc),
-                    },
-                )
+                with db.begin_nested():
+                    db.execute(
+                        text(
+                            """
+                            INSERT INTO entity_embeddings (
+                                entity_type,
+                                entity_id,
+                                embedding,
+                                embedding_model,
+                                embedding_dimension,
+                                created_at
+                            ) VALUES (
+                                'job',
+                                :entity_id,
+                                CAST(:embedding AS vector),
+                                :embedding_model,
+                                :embedding_dimension,
+                                :created_at
+                            )
+                            ON CONFLICT (entity_type, entity_id, embedding_model)
+                            DO UPDATE SET
+                                embedding = EXCLUDED.embedding,
+                                embedding_dimension = EXCLUDED.embedding_dimension,
+                                created_at = EXCLUDED.created_at
+                            """
+                        ),
+                        {
+                            "entity_id": job.job_id,
+                            "embedding": embedding_literal,
+                            "embedding_model": selected_model,
+                            "embedding_dimension": cls.EMBEDDING_DIMENSION,
+                            "created_at": datetime.now(timezone.utc),
+                        },
+                    )
                 processed += 1
-            except Exception:
-                db.rollback()
+            except Exception as exc:
+                logger.warning("Failed to sync embedding for job %s: %s", job.job_id, exc)
                 failed += 1
                 continue
 

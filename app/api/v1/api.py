@@ -1,4 +1,5 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from app.core.auth import require_staff
 # Import biến 'router' từ file crawler.py trong thư mục endpoints
 from app.api.v1.endpoints import crawler
 from app.api.v1.endpoints import analyzer
@@ -21,4 +22,5 @@ api_router.include_router(
     question_benchmark.router,
     prefix="/interview/benchmarks",
     tags=["Interview Research - RQ1"],
+    dependencies=[Depends(require_staff)],
 )

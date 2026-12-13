@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import logging
 import re
+import threading
+import time
 from typing import Any
 
 from google import genai
@@ -9,45 +13,60 @@ from google.genai import types
 
 from app.core.config import settings
 
+logger = logging.getLogger(__name__)
+
 
 class AIService:
 	MODEL_NAME = settings.GEMINI_MODEL
+	_QUOTA_COOLDOWN_SECONDS: float = 300.0
 
-	_gemini_quota_exhausted: bool = False
+	_quota_cooldown_until: float = 0.0
+	_client_lock = threading.Lock()
+	_cached_client: genai.Client | None = None
+	_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="gemini")
+
+	@classmethod
+	def _is_in_quota_cooldown(cls) -> bool:
+		return time.monotonic() < cls._quota_cooldown_until
 
 	@staticmethod
 	def _generate_content_safe(prompt: str, timeout: float = 3.5) -> str:
-		if AIService._gemini_quota_exhausted:
+		if AIService._is_in_quota_cooldown():
 			return ""
-		import concurrent.futures
 		try:
 			client = AIService._build_client()
-			with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-				future = executor.submit(
-					client.models.generate_content,
-					model=AIService.MODEL_NAME,
-					contents=prompt,
-				)
-				response = future.result(timeout=timeout)
-				return (response.text or "").strip() if response else ""
+			future = AIService._executor.submit(
+				client.models.generate_content,
+				model=AIService.MODEL_NAME,
+				contents=prompt,
+			)
+			response = future.result(timeout=timeout)
+			return (response.text or "").strip() if response else ""
 		except concurrent.futures.TimeoutError:
-			print(f"[WARN] Gemini call timed out after {timeout}s - using fast fallback")
+			logger.warning("Gemini call timed out after %ss - using fast fallback", timeout)
 			return ""
 		except Exception as exc:
 			err_str = str(exc)
 			if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str.lower() or "503" in err_str:
-				print(f"[INFO] Gemini API tạm hết quota hoặc đang quá tải (429/503). Hệ thống tự động chuyển sang Mô hình ML cục bộ siêu tốc!")
-				AIService._gemini_quota_exhausted = True
+				logger.info(
+					"Gemini API quota/overload (429/503). Entering %ss cooldown and falling back to local ML.",
+					AIService._QUOTA_COOLDOWN_SECONDS,
+				)
+				AIService._quota_cooldown_until = time.monotonic() + AIService._QUOTA_COOLDOWN_SECONDS
 			else:
-				print(f"[WARN] Gemini call failed ({exc}) - using fast fallback")
+				logger.warning("Gemini call failed (%s) - using fast fallback", exc)
 			return ""
 
-	@staticmethod
-	def _build_client() -> genai.Client:
-		return genai.Client(
-			api_key=settings.GEMINI_API_KEY,
-			http_options={"api_version": "v1"},
-		)
+	@classmethod
+	def _build_client(cls) -> genai.Client:
+		if cls._cached_client is None:
+			with cls._client_lock:
+				if cls._cached_client is None:
+					cls._cached_client = genai.Client(
+						api_key=settings.GEMINI_API_KEY,
+						http_options={"api_version": "v1"},
+					)
+		return cls._cached_client
 
 	@staticmethod
 	def _extract_json(text: str) -> dict[str, Any] | None:
@@ -90,8 +109,8 @@ class AIService:
 				return response.text.strip()
 			return "AI không trả về kỹ năng."
 		except Exception as exc:
-			print(f"--- THÔNG BÁO LỖI: {str(exc)} ---")
-			return f"Lỗi AI: {str(exc)}"
+			logger.warning("extract_skills failed: %s", exc)
+			return "Lỗi AI khi trích xuất kỹ năng."
 
 	@staticmethod
 	def extract_cv_profile(cv_text: str, skill_candidates: list[str]) -> dict[str, Any] | None:

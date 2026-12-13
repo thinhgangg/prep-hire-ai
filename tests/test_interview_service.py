@@ -70,6 +70,7 @@ class AdaptiveQuestionEngineTests(unittest.TestCase):
             )
 
         with (
+            patch("app.services.interview_service.settings.INTERVIEW_QUESTION_CANDIDATE_COUNT", 4),
             patch.object(LLMProviderService, "pool_specs", return_value=specs),
             patch.object(LLMProviderService, "is_configured", return_value=True),
             patch.object(AdaptiveQuestionEngine, "generate", side_effect=generated_for_provider),

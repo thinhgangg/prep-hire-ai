@@ -26,7 +26,7 @@ from app.services.skill_normalization import (
 
 
 class CvIngestService:
-	_last_uploaded_job_ai_payload: dict = {}
+	_MAX_DOCX_XML_BYTES = 10 * 1024 * 1024  # 10 MB uncompressed XML guard against ZIP bombs
 
 	_fallback_skills = [
 		"Python",
@@ -123,9 +123,14 @@ class CvIngestService:
 
 	@staticmethod
 	def _extract_text_from_docx(file_bytes: bytes) -> str:
+		if not file_bytes.startswith(b"PK\x03\x04"):
+			raise ValueError("Invalid DOCX file signature")
 		try:
 			with ZipFile(BytesIO(file_bytes)) as archive:
-				xml_content = archive.read("word/document.xml")
+				info = archive.getinfo("word/document.xml")
+				if info.file_size > CvIngestService._MAX_DOCX_XML_BYTES:
+					raise ValueError("DOCX content exceeds maximum allowed uncompressed size")
+				xml_content = archive.read(info)
 		except (KeyError, BadZipFile) as exc:
 			raise ValueError("Invalid DOCX file") from exc
 
@@ -148,6 +153,8 @@ class CvIngestService:
 		content = (content_type or "").lower()
 
 		if lower_name.endswith(".pdf") or "pdf" in content:
+			if not file_bytes.lstrip().startswith(b"%PDF-"):
+				raise ValueError("Invalid PDF file signature")
 			raw_text = CvIngestService._extract_text_from_pdf(file_bytes)
 		elif lower_name.endswith(".docx") or "wordprocessingml" in content:
 			raw_text = CvIngestService._extract_text_from_docx(file_bytes)
@@ -166,6 +173,12 @@ class CvIngestService:
 
 	@staticmethod
 	def extract_text_from_job_file(filename: str, content_type: Optional[str], file_bytes: bytes) -> str:
+		if not file_bytes:
+			raise ValueError("Uploaded file is empty")
+
+		if len(file_bytes) > 5 * 1024 * 1024:
+			raise ValueError("File size exceeds 5MB limit")
+
 		lower_name = (filename or "").lower()
 		content = (content_type or "").lower()
 		if lower_name.endswith((".png", ".jpg", ".jpeg", ".webp")) or content.startswith("image/"):
@@ -175,13 +188,9 @@ class CvIngestService:
 				raise ValueError("Could not extract enough text from JD image. Check GEMINI_API_KEY or upload a clearer image")
 			return cleaned
 
-		if not file_bytes:
-			raise ValueError("Uploaded file is empty")
-
-		if len(file_bytes) > 5 * 1024 * 1024:
-			raise ValueError("File size exceeds 5MB limit")
-
 		if lower_name.endswith(".pdf") or "pdf" in content:
+			if not file_bytes.lstrip().startswith(b"%PDF-"):
+				raise ValueError("Invalid PDF file signature")
 			raw_text = CvIngestService._extract_text_from_pdf(file_bytes)
 		elif lower_name.endswith(".docx") or "wordprocessingml" in content:
 			raw_text = CvIngestService._extract_text_from_docx(file_bytes)
@@ -675,12 +684,12 @@ class CvIngestService:
 		return False
 
 	@staticmethod
-	def build_uploaded_job_context(
+	def build_uploaded_job_context_with_meta(
 		db: Session,
 		job_text: str,
 		filename: str | None = None,
 		use_ai: bool = True,
-	) -> JobContext:
+	) -> tuple[JobContext, dict]:
 		cleaned_text = CvIngestService._clean_text(job_text)
 		if len(cleaned_text) < 30:
 			raise ValueError("JD text is too short")
@@ -690,8 +699,8 @@ class CvIngestService:
 		candidate_map = {canonicalize_skill_key(name): name for name in skill_candidates}
 
 		ai_job = (AIService.extract_job_profile(cleaned_text, skill_candidates) or {}) if use_ai else {}
-		CvIngestService._last_uploaded_job_ai_payload = ai_job if isinstance(ai_job, dict) else {}
-		ai_skills = ai_job.get("job_skills", []) if isinstance(ai_job, dict) else []
+		ai_job_dict = ai_job if isinstance(ai_job, dict) else {}
+		ai_skills = ai_job_dict.get("job_skills", [])
 		if not isinstance(ai_skills, list):
 			ai_skills = []
 
@@ -778,7 +787,7 @@ class CvIngestService:
 		if not is_remote:
 			is_remote = "remote" in f"{location} {cleaned_text}".lower()
 
-		return JobContext(
+		context = JobContext(
 			job_id=0,
 			title=title[:255],
 			source_url=f"uploaded://{filename or 'jd'}",
@@ -788,3 +797,16 @@ class CvIngestService:
 			job_is_remote=is_remote,
 			job_skills=sorted(job_skills.values(), key=lambda item: (item.importance, item.name.lower()), reverse=True),
 		)
+		return context, ai_job_dict
+
+	@staticmethod
+	def build_uploaded_job_context(
+		db: Session,
+		job_text: str,
+		filename: str | None = None,
+		use_ai: bool = True,
+	) -> JobContext:
+		context, _ = CvIngestService.build_uploaded_job_context_with_meta(
+			db, job_text, filename=filename, use_ai=use_ai
+		)
+		return context

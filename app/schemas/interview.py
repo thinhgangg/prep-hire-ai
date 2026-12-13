@@ -152,12 +152,16 @@ class InterviewEvidenceSummaryResponse(BaseModel):
 
 
 class InterviewGazeEventPayload(BaseModel):
+    event_id: str | None = Field(default=None, max_length=64)
     timestamp: str
     direction: str
     duration: float = 0.0
     behavior: str | None = None
     penalty: float | None = None
     snapshot: str | None = None
+    clip_path: str | None = Field(default=None, max_length=256)
+    clip_duration_sec: float | None = Field(default=None, ge=0.0, le=60.0)
+    thumbnail_path: str | None = Field(default=None, max_length=256)
     question_index: int | None = None
     question_text: str | None = None
 

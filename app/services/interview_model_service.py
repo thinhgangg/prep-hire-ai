@@ -427,8 +427,8 @@ class InterviewModelService:
                 "model_type": (
                     cls._ranker.artifact.get("model_type") if cls._ranker else None
                 ),
-                "artifact_path": str(ranker_path),
-                "error": cls._ranker_error,
+                "artifact_path": ranker_path.name,
+                "error": "unavailable" if cls._ranker_error else None,
             },
             "answer_scorer": {
                 "ready": cls._answer_scorer is not None,
@@ -437,7 +437,7 @@ class InterviewModelService:
                     if cls._answer_scorer
                     else None
                 ),
-                "artifact_path": str(scorer_path),
-                "error": cls._answer_scorer_error,
+                "artifact_path": scorer_path.name,
+                "error": "unavailable" if cls._answer_scorer_error else None,
             },
         }

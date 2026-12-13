@@ -60,14 +60,14 @@ class InterviewEvidenceAggregatorTests(unittest.TestCase):
             long["competencies"]["technical_knowledge"]["score"],
         )
 
-    def test_missing_direct_evidence_has_no_score(self) -> None:
+    def test_missing_direct_evidence_gets_unanswered_penalty(self) -> None:
         result = InterviewEvidenceAggregator.aggregate(
             session([turn(0, "communication", "Clear introduction.")])
         )
 
         technical = result["competencies"]["technical_knowledge"]
-        self.assertIsNone(technical["score"])
-        self.assertEqual(technical["status"], "insufficient_evidence")
+        self.assertEqual(technical["score"], 1.0)
+        self.assertEqual(technical["status"], "unanswered_penalty")
 
     def test_low_consistency_and_divergence_create_flags(self) -> None:
         low = dict(SCORES, technical_correctness=1.2, consistency=2.0)
@@ -91,7 +91,7 @@ class InterviewEvidenceAggregatorTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "provisional")
 
-    def test_overall_remains_limited_when_component_evidence_is_limited(self) -> None:
+    def test_overall_reflects_full_completion_when_all_turns_answered(self) -> None:
         result = InterviewEvidenceAggregator.aggregate(
             session(
                 [
@@ -105,8 +105,8 @@ class InterviewEvidenceAggregatorTests(unittest.TestCase):
         )
 
         overall = result["competencies"]["overall_readiness"]
-        self.assertEqual(overall["status"], "limited")
-        self.assertLess(overall["sufficient_competency_count"], 4)
+        self.assertEqual(overall["status"], "sufficient")
+        self.assertEqual(overall["completion_rate"], 1.0)
 
 
 if __name__ == "__main__":

@@ -51,12 +51,25 @@ def _decode_jwt(token: str) -> dict:
     last_err: Exception | None = None
     for secret in secrets_to_try:
         try:
-            return jwt.decode(token, secret, algorithms=[settings.JWT_ALGORITHM])
+            payload = jwt.decode(
+                token,
+                secret,
+                algorithms=[settings.JWT_ALGORITHM],
+                options={"require": ["exp", "sub"]},
+            )
+            if payload.get("typ") == "refresh":
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Không thể sử dụng refresh token để truy cập API.",
+                )
+            return payload
         except jwt.ExpiredSignatureError as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Phiên đăng nhập đã hết hạn.",
             ) from exc
+        except HTTPException:
+            raise
         except jwt.InvalidTokenError as exc:
             last_err = exc
     raise HTTPException(
@@ -94,7 +107,7 @@ def get_request_actor(
                 email=str(payload.get("email") or "").strip(),
             )
 
-    if not settings.AUTH_ENFORCED:
+    if not settings.AUTH_ENFORCED and settings.DEBUG:
         return RequestActor(user_id=None, role="ADMIN", is_internal_gateway=False)
 
     raise HTTPException(
@@ -114,12 +127,23 @@ def require_staff(
     return actor
 
 
+def require_admin(
+    actor: RequestActor = Depends(get_request_actor),
+) -> RequestActor:
+    if actor.role.upper() != "ADMIN":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ Quản trị viên mới có quyền thực hiện thao tác này.",
+        )
+    return actor
+
+
 def assert_session_access(session, actor: RequestActor) -> None:
-    """Prevent IDOR: Candidates can only access sessions belonging to them."""
+    """Prevent IDOR (fail-closed): Candidates can only access sessions explicitly owned by them."""
     if actor.is_staff:
         return
     session_uid = getattr(session, "user_id", None)
-    if session_uid is not None and actor.user_id is not None and session_uid != actor.user_id:
+    if actor.user_id is None or session_uid is None or session_uid != actor.user_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Bạn không có quyền truy cập phiên phỏng vấn của người khác.",

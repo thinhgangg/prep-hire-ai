@@ -1,10 +1,10 @@
-import time
+import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from sqlalchemy import text
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.auth import (
     RequestActor,
@@ -12,7 +12,10 @@ from app.core.auth import (
     get_request_actor,
     require_staff,
 )
-from app.db.session import engine, get_db
+from app.core.uploads import read_upload_limited
+from app.db.session import get_db
+
+logger = logging.getLogger(__name__)
 from app.models.candidate_evaluation import CandidateEvaluation
 from app.models.expert_annotation import ExpertAnnotation
 from app.models.interview_evidence_summary import InterviewEvidenceSummary
@@ -63,35 +66,42 @@ from app.services.synthetic_interview_context_service import SyntheticInterviewC
 router = APIRouter()
 
 _MAX_GAZE_SNAPSHOT_EVENTS = 12
-_MAX_SNAPSHOT_DATA_LEN = 350_000
+_MAX_SNAPSHOT_DATA_LEN = 120_000
 
 
 def _ensure_gaze_and_review_tables(db: Session) -> None:
+    """No-op on PostgreSQL (managed by Alembic); prevents per-request ACCESS EXCLUSIVE locks."""
     try:
         bind = db.get_bind()
-        if bind is not None:
+        if bind is not None and bind.dialect.name == "sqlite":
             InterviewGazeReport.__table__.create(bind=bind, checkfirst=True)
             InterviewReview.__table__.create(bind=bind, checkfirst=True)
-            db.execute(text("ALTER TABLE interview_reviews ADD COLUMN IF NOT EXISTS override_score DOUBLE PRECISION"))
-            db.execute(text("ALTER TABLE interview_reviews ADD COLUMN IF NOT EXISTS override_reason TEXT"))
-            db.commit()
     except Exception:
-        try:
-            db.rollback()
-        except Exception:
-            pass
+        pass
 
 
 def _assert_hr_session_job_access(db: Session, session, actor: RequestActor) -> None:
-    if actor.role.upper() == "HR" and actor.user_id is not None and getattr(session, "source_job_id", None):
-        from app.models.job import Job
+    if actor.role.upper() != "HR":
+        return
+    if actor.user_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Không thể xác minh quyền sở hữu tin tuyển dụng của HR.",
+        )
+    source_job_id = getattr(session, "source_job_id", None)
+    if not source_job_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn chỉ được truy cập phiên phỏng vấn thuộc tin tuyển dụng do mình tạo.",
+        )
+    from app.models.job import Job
 
-        job = db.query(Job).filter(Job.job_id == session.source_job_id).first()
-        if job and getattr(job, "created_by_user_id", None) is not None and job.created_by_user_id != actor.user_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Bạn chỉ được xem phiên phỏng vấn thuộc tin tuyển dụng của mình.",
-            )
+    job = db.query(Job).filter(Job.job_id == source_job_id).first()
+    if not job or getattr(job, "created_by_user_id", None) != actor.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn chỉ được truy cập phiên phỏng vấn thuộc tin tuyển dụng do mình tạo.",
+        )
 
 
 def _load_reviews_map(db: Session, session_ids: list[str]) -> dict[str, InterviewReview]:
@@ -338,7 +348,12 @@ def _annotation_response(annotation) -> ExpertAnnotationResponse:
 
 
 def _resolve_bound_user_id(actor: RequestActor, requested_user_id: int | None) -> int | None:
-    if not actor.is_staff and actor.user_id is not None:
+    if not actor.is_staff:
+        if actor.user_id is None and requested_user_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Không thể chỉ định user_id khác với tài khoản đang đăng nhập.",
+            )
         return actor.user_id
     return requested_user_id if requested_user_id is not None else actor.user_id
 
@@ -355,7 +370,9 @@ def get_research_rubrics() -> dict:
     "/realtime-models/status",
     response_model=RealtimeInterviewModelStatusResponse,
 )
-def get_realtime_model_status() -> RealtimeInterviewModelStatusResponse:
+def get_realtime_model_status(
+    _: RequestActor = Depends(require_staff),
+) -> RealtimeInterviewModelStatusResponse:
     return RealtimeInterviewModelStatusResponse(**InterviewModelService.status())
 
 
@@ -374,115 +391,136 @@ async def create_session_from_upload(
     job_title: str | None = Form(default=None),
     job_company: str | None = Form(default=None),
     language: str = Form(default="vi"),
-    max_questions: int = Form(default=5),
+    max_questions: int = Form(default=5, ge=1, le=20),
     allow_external_ai: bool = Form(default=True),
     user_id: int | None = Form(default=None),
     actor: RequestActor = Depends(get_request_actor),
     db: Session = Depends(get_db),
 ) -> InterviewSessionResponse:
+    normalized_language = (language or "vi").strip().lower()
+    if normalized_language not in {"vi", "en"}:
+        raise HTTPException(status_code=400, detail="language must be 'vi' or 'en'")
+
     bound_uid = _resolve_bound_user_id(actor, user_id)
+    cv_bytes = await read_upload_limited(cv_file) if (cv_file and cv_file.filename) else None
+    jd_bytes = await read_upload_limited(jd_file) if (jd_file and jd_file.filename) else None
 
-    final_cv_text = ""
-    if cv_file and cv_file.filename:
-        cv_bytes = await cv_file.read()
-        final_cv_text = CvIngestService.extract_text_from_file(
-            cv_file.filename, cv_file.content_type, cv_bytes
-        )
-    elif cv_text and len(cv_text.strip()) >= 30:
-        final_cv_text = cv_text.strip()
-    elif cv_id:
-        from app.models.cv import CV
+    def _run_upload_session() -> InterviewSessionResponse:
+        final_cv_text = ""
+        if cv_file and cv_file.filename and cv_bytes is not None:
+            final_cv_text = CvIngestService.extract_text_from_file(
+                cv_file.filename, cv_file.content_type, cv_bytes
+            )
+        elif cv_text and len(cv_text.strip()) >= 30:
+            final_cv_text = cv_text.strip()
+        elif cv_id:
+            from app.models.cv import CV
 
-        cv_row = db.query(CV).filter(CV.cv_id == cv_id).first()
-        if cv_row:
-            final_cv_text, _ = StoredInterviewDemoService.load_cv_text(db, cv_row)
-
-    if not final_cv_text or len(final_cv_text) < 30:
-        raise HTTPException(
-            status_code=400,
-            detail="Vui lòng tải lên file CV (PDF/DOCX/TXT) hoặc chọn một CV hợp lệ",
-        )
-
-    final_jd_text = ""
-    job_row = None
-    resolved_job_title = (job_title or "").strip() or None
-    resolved_job_company = (job_company or "").strip() or None
-    if jd_file and jd_file.filename:
-        jd_bytes = await jd_file.read()
-        final_jd_text = CvIngestService.extract_text_from_file(
-            jd_file.filename, jd_file.content_type, jd_bytes
-        )
-    elif jd_text and len(jd_text.strip()) >= 30:
-        final_jd_text = jd_text.strip()
-    elif job_id:
-        from app.models.job import Job
-
-        job_row = db.query(Job).filter(Job.job_id == job_id).first()
-        if job_row:
-            final_jd_text = StoredInterviewDemoService.build_job_text(job_row)
-            resolved_job_title = job_row.title
-            if job_row.company:
-                resolved_job_company = job_row.company.name
-            if getattr(job_row, "interview_max_questions", None):
-                max_questions = int(job_row.interview_max_questions)
-            if actor.role.upper() == "CANDIDATE" and bound_uid:
-                existing_active = (
-                    db.query(InterviewSession)
-                    .filter(
-                        InterviewSession.user_id == bound_uid,
-                        InterviewSession.source_job_id == job_id,
-                        InterviewSession.status == "active",
+            cv_row = db.query(CV).filter(CV.cv_id == cv_id).first()
+            if cv_row:
+                if not actor.is_staff and getattr(cv_row, "user_user_id", None) != actor.user_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Bạn không có quyền sử dụng hồ sơ CV của người khác.",
                     )
-                    .order_by(InterviewSession.created_at.desc())
-                    .first()
-                )
-                if existing_active:
-                    return _session_response(existing_active, job=job_row)
-                max_att = int(getattr(job_row, "max_attempts", 0) or 0)
-                if max_att > 0:
-                    attempt_count = (
+                final_cv_text, _ = StoredInterviewDemoService.load_cv_text(db, cv_row)
+
+        if not final_cv_text or len(final_cv_text) < 30:
+            raise HTTPException(
+                status_code=400,
+                detail="Vui lòng tải lên file CV (PDF/DOCX/TXT) hoặc chọn một CV hợp lệ",
+            )
+
+        final_jd_text = ""
+        job_row = None
+        resolved_job_title = (job_title or "").strip() or None
+        resolved_job_company = (job_company or "").strip() or None
+        effective_max_questions = max_questions
+
+        if jd_file and jd_file.filename and jd_bytes is not None:
+            final_jd_text = CvIngestService.extract_text_from_file(
+                jd_file.filename, jd_file.content_type, jd_bytes
+            )
+        elif jd_text and len(jd_text.strip()) >= 30:
+            final_jd_text = jd_text.strip()
+        elif job_id:
+            from app.models.job import Job
+
+            job_row = db.query(Job).filter(Job.job_id == job_id).first()
+            if job_row:
+                final_jd_text = StoredInterviewDemoService.build_job_text(job_row)
+                resolved_job_title = job_row.title
+                if job_row.company:
+                    resolved_job_company = job_row.company.name
+                if getattr(job_row, "interview_max_questions", None):
+                    effective_max_questions = int(job_row.interview_max_questions)
+                if actor.role.upper() == "CANDIDATE" and bound_uid:
+                    existing_active = (
                         db.query(InterviewSession)
                         .filter(
                             InterviewSession.user_id == bound_uid,
                             InterviewSession.source_job_id == job_id,
+                            InterviewSession.status == "active",
                         )
-                        .count()
+                        .order_by(InterviewSession.created_at.desc())
+                        .first()
                     )
-                    if attempt_count >= max_att:
-                        raise HTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            detail=f"Bạn đã sử dụng hết số lượt phỏng vấn cho phép ({attempt_count}/{max_att}) cho vị trí này.",
+                    if existing_active:
+                        return _session_response(existing_active, job=job_row)
+                    max_att = int(getattr(job_row, "max_attempts", 0) or 0)
+                    if max_att > 0:
+                        attempt_count = (
+                            db.query(InterviewSession)
+                            .filter(
+                                InterviewSession.user_id == bound_uid,
+                                InterviewSession.source_job_id == job_id,
+                            )
+                            .count()
                         )
+                        if attempt_count >= max_att:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail=f"Bạn đã sử dụng hết số lượt phỏng vấn cho phép ({attempt_count}/{max_att}) cho vị trí này.",
+                            )
 
-    if not final_jd_text or len(final_jd_text) < 30:
-        raise HTTPException(
-            status_code=400,
-            detail="Vui lòng chọn vị trí tuyển dụng hoặc nhập/tải lên mô tả công việc (JD)",
-        )
+        if not final_jd_text or len(final_jd_text) < 30:
+            raise HTTPException(
+                status_code=400,
+                detail="Vui lòng chọn vị trí tuyển dụng hoặc nhập/tải lên mô tả công việc (JD)",
+            )
+
+        try:
+            session = InterviewSessionService.create(
+                db=db,
+                cv_text=final_cv_text,
+                jd_text=final_jd_text,
+                language=normalized_language,
+                max_questions=effective_max_questions,
+                allow_external_ai=allow_external_ai,
+                research_consent=False,
+                user_id=bound_uid,
+                context_source="stored_job" if job_id else "user_upload",
+                source_cv_id=cv_id,
+                source_job_id=job_id,
+                job_title=resolved_job_title,
+                job_company=resolved_job_company,
+            )
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.error("Failed to create upload interview session: %s", exc)
+            raise HTTPException(
+                status_code=500, detail="Lỗi khởi tạo phiên phỏng vấn."
+            ) from exc
+
+        return _session_response(session, job=job_row)
 
     try:
-        session = InterviewSessionService.create(
-            db=db,
-            cv_text=final_cv_text,
-            jd_text=final_jd_text,
-            language=language,
-            max_questions=max_questions,
-            allow_external_ai=allow_external_ai,
-            research_consent=False,
-            user_id=bound_uid,
-            context_source="stored_job" if job_id else "user_upload",
-            source_cv_id=cv_id,
-            source_job_id=job_id,
-            job_title=resolved_job_title,
-            job_company=resolved_job_company,
-        )
-    except (ValueError, SQLAlchemyError) as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=500, detail=f"Lỗi khởi tạo phiên phỏng vấn: {exc}"
-        ) from exc
-
-    return _session_response(session, job=job_row)
+        return await run_in_threadpool(_run_upload_session)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post(
@@ -537,39 +575,44 @@ async def create_interview_session_from_cv_file(
     if normalized_language not in {"vi", "en"}:
         raise HTTPException(status_code=400, detail="language must be 'vi' or 'en'")
 
-    try:
-        cv_bytes = await cv_file.read()
-        cv_text = CvIngestService.extract_text_from_file(
-            cv_file.filename or "cv",
-            cv_file.content_type,
-            cv_bytes,
-        )
-        session = InterviewSessionService.create(
-            db=db,
-            cv_text=cv_text,
-            jd_text=jd_text,
-            language=normalized_language,
-            max_questions=max_questions,
-            allow_external_ai=allow_external_ai,
-            research_consent=research_consent,
-            user_id=actor.user_id,
-        )
-    except ValueError as exc:
-        db.rollback()
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except SQLAlchemyError as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to create interview session: {exc}",
-        ) from exc
-    except Exception as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=500, detail=f"Failed to read CV file: {exc}"
-        ) from exc
+    cv_bytes = await read_upload_limited(cv_file)
 
-    return _session_response(session)
+    def _run_create_from_file() -> InterviewSessionResponse:
+        try:
+            cv_text = CvIngestService.extract_text_from_file(
+                cv_file.filename or "cv",
+                cv_file.content_type,
+                cv_bytes,
+            )
+            session = InterviewSessionService.create(
+                db=db,
+                cv_text=cv_text,
+                jd_text=jd_text,
+                language=normalized_language,
+                max_questions=max_questions,
+                allow_external_ai=allow_external_ai,
+                research_consent=research_consent,
+                user_id=actor.user_id,
+            )
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.error("Failed to create interview session from file: %s", exc)
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to create interview session",
+            ) from exc
+        except Exception as exc:
+            db.rollback()
+            logger.error("Failed to read CV file: %s", exc)
+            raise HTTPException(
+                status_code=500, detail="Failed to read CV file"
+            ) from exc
+        return _session_response(session)
+
+    return await run_in_threadpool(_run_create_from_file)
 
 
 @router.post(
@@ -609,12 +652,15 @@ def create_synthetic_interview_session(
 
 @router.get("/sessions", response_model=list[InterviewSessionResponse])
 def list_all_sessions(
-    limit: int = 100,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     actor: RequestActor = Depends(require_staff),
     db: Session = Depends(get_db),
 ) -> list[InterviewSessionResponse]:
-    sessions = InterviewSessionService.list_all(db, limit=limit)
-    if actor.role.upper() == "HR" and actor.user_id is not None:
+    owned_job_ids: set[int] | None = None
+    if actor.role.upper() == "HR":
+        if actor.user_id is None:
+            return []
         from app.models.job import Job
 
         owned_job_ids = {
@@ -623,9 +669,9 @@ def list_all_sessions(
             .filter(Job.created_by_user_id == actor.user_id)
             .all()
         }
-        sessions = [
-            s for s in sessions if getattr(s, "source_job_id", None) in owned_job_ids
-        ]
+    sessions = InterviewSessionService.list_all(
+        db, limit=limit, offset=offset, source_job_ids=owned_job_ids
+    )
     reviews_map = _load_reviews_map(db, [s.session_id for s in sessions])
     users_map = _load_users_map(db, [getattr(s, "user_id", None) for s in sessions])
     return [
@@ -642,6 +688,8 @@ def list_all_sessions(
 @router.get("/users/{user_id}/sessions", response_model=list[InterviewSessionResponse])
 def list_user_sessions(
     user_id: int,
+    limit: int = Query(default=30, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     actor: RequestActor = Depends(get_request_actor),
     db: Session = Depends(get_db),
 ) -> list[InterviewSessionResponse]:
@@ -650,7 +698,21 @@ def list_user_sessions(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Bạn chỉ được xem danh sách phiên phỏng vấn của chính mình.",
         )
-    sessions = InterviewSessionService.list_for_user(db, user_id)
+    owned_job_ids: set[int] | None = None
+    if actor.role.upper() == "HR":
+        if actor.user_id is None:
+            return []
+        from app.models.job import Job
+
+        owned_job_ids = {
+            row[0]
+            for row in db.query(Job.job_id)
+            .filter(Job.created_by_user_id == actor.user_id)
+            .all()
+        }
+    sessions = InterviewSessionService.list_for_user(
+        db, user_id, limit=limit, offset=offset, source_job_ids=owned_job_ids
+    )
     reviews_map = _load_reviews_map(db, [s.session_id for s in sessions])
     users_map = _load_users_map(db, [user_id])
     owner = users_map.get(user_id)
@@ -702,6 +764,7 @@ def delete_interview_session(
     if not session:
         raise HTTPException(status_code=404, detail="Interview session not found")
     assert_session_access(session, actor)
+    _assert_hr_session_job_access(db, session, actor)
 
     try:
         for child_model in (
@@ -725,8 +788,9 @@ def delete_interview_session(
         db.commit()
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.error("Failed to delete interview session %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=500, detail=f"Failed to delete interview session: {exc}"
+            status_code=500, detail="Failed to delete interview session"
         ) from exc
     return {"status": "deleted", "session_id": session_id}
 
@@ -742,6 +806,7 @@ def submit_interview_answer(
     if not existing:
         raise HTTPException(status_code=404, detail="Interview session not found")
     assert_session_access(existing, actor)
+    _assert_hr_session_job_access(db, existing, actor)
 
     try:
         session = InterviewSessionService.submit_answer(
@@ -753,8 +818,9 @@ def submit_interview_answer(
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.error("Failed to save interview answer for %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=500, detail=f"Failed to save interview answer: {exc}"
+            status_code=500, detail="Failed to save interview answer"
         ) from exc
     return _session_response(session)
 
@@ -775,14 +841,19 @@ def upsert_session_gaze_report(
     if not session:
         raise HTTPException(status_code=404, detail="Interview session not found")
     assert_session_access(session, actor)
+    _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
 
     sanitized_events: list[dict] = []
     snapshot_count = 0
     for ev in payload.gaze_events[:60]:
         ev_dict = ev.model_dump(mode="json")
+        has_storage_media = bool(ev_dict.get("clip_path") or ev_dict.get("thumbnail_path"))
         snap = ev_dict.get("snapshot")
-        if snap:
+        if has_storage_media:
+            # Drop inline base64 snapshot once violation clip/thumbnail is stored on Supabase Storage.
+            ev_dict["snapshot"] = None
+        elif snap:
             if snapshot_count >= _MAX_GAZE_SNAPSHOT_EVENTS or len(snap) > _MAX_SNAPSHOT_DATA_LEN:
                 ev_dict["snapshot"] = None
             else:
@@ -796,6 +867,11 @@ def upsert_session_gaze_report(
             .filter(InterviewGazeReport.session_id == session_id)
             .first()
         )
+        if report is not None and not actor.is_staff and session.status == "completed":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Báo cáo hướng nhìn của phiên đã hoàn thành không thể ghi đè.",
+            )
         if report is None:
             report = InterviewGazeReport(
                 session_id=session_id,
@@ -820,10 +896,13 @@ def upsert_session_gaze_report(
         report.updated_at = now
         db.commit()
         db.refresh(report)
+    except HTTPException:
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.error("Failed to save gaze report for %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=500, detail=f"Failed to save gaze report: {exc}"
+            status_code=500, detail="Failed to save gaze report"
         ) from exc
     return _gaze_response(report)
 
@@ -838,6 +917,7 @@ def get_session_gaze_report(
     if not session:
         raise HTTPException(status_code=404, detail="Interview session not found")
     assert_session_access(session, actor)
+    _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
 
     report = (
@@ -959,14 +1039,16 @@ def create_interview_evidence_summary(
     if not session:
         raise HTTPException(status_code=404, detail="Interview session not found")
     assert_session_access(session, actor)
+    _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
     try:
         summary = InterviewEvidenceSummaryService.create_or_update(db, session)
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.error("Failed to aggregate interview evidence for %s: %s", session_id, exc)
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to aggregate interview evidence: {exc}",
+            detail="Failed to aggregate interview evidence",
         ) from exc
     return _evidence_summary_response(summary)
 
@@ -984,6 +1066,7 @@ def get_interview_evidence_summary(
     if not session:
         raise HTTPException(status_code=404, detail="Interview session not found")
     assert_session_access(session, actor)
+    _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
     summary = InterviewEvidenceSummaryService.get(db, session_id)
     if not summary:
@@ -1006,6 +1089,7 @@ def evaluate_candidate(
     if not session:
         raise HTTPException(status_code=404, detail="Interview session not found")
     assert_session_access(session, actor)
+    _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
     try:
         evaluation = CandidateEvaluationService.create(db, session_id, payload.model_name)
@@ -1015,11 +1099,13 @@ def evaluate_candidate(
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
     except RuntimeError as exc:
         db.rollback()
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.error("Evaluation runtime error for %s: %s", session_id, exc)
+        raise HTTPException(status_code=502, detail="AI evaluation service failed") from exc
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.error("Failed to save candidate evaluation for %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=500, detail=f"Failed to save candidate evaluation: {exc}"
+            status_code=500, detail="Failed to save candidate evaluation"
         ) from exc
     return _evaluation_response(evaluation)
 
@@ -1037,6 +1123,7 @@ def list_candidate_evaluations(
     if not session:
         raise HTTPException(status_code=404, detail="Interview session not found")
     assert_session_access(session, actor)
+    _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
     return [
         _evaluation_response(item)
@@ -1051,9 +1138,13 @@ def list_candidate_evaluations(
 def save_expert_annotation(
     session_id: str,
     payload: ExpertAnnotationRequest,
-    _: RequestActor = Depends(require_staff),
+    actor: RequestActor = Depends(require_staff),
     db: Session = Depends(get_db),
 ) -> ExpertAnnotationResponse:
+    session = InterviewSessionService.get(db, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Interview session not found")
+    _assert_hr_session_job_access(db, session, actor)
     try:
         annotation = ExpertConsensusService.create_annotation(
             db,
@@ -1068,8 +1159,9 @@ def save_expert_annotation(
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.error("Failed to save expert annotation for %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=500, detail=f"Failed to save expert annotation: {exc}"
+            status_code=500, detail="Failed to save expert annotation"
         ) from exc
     return _annotation_response(annotation)
 
@@ -1080,11 +1172,13 @@ def save_expert_annotation(
 )
 def get_expert_consensus(
     session_id: str,
-    _: RequestActor = Depends(require_staff),
+    actor: RequestActor = Depends(require_staff),
     db: Session = Depends(get_db),
 ) -> ExpertConsensusResponse:
-    if not InterviewSessionService.get(db, session_id):
+    session = InterviewSessionService.get(db, session_id)
+    if not session:
         raise HTTPException(status_code=404, detail="Interview session not found")
+    _assert_hr_session_job_access(db, session, actor)
     annotations = ExpertConsensusService.list_annotations(db, session_id)
     result = ExpertConsensusService.consensus_from_annotations(annotations)
     return ExpertConsensusResponse(session_id=session_id, **result)
@@ -1154,24 +1248,29 @@ async def extract_interview_context_files(
     db: Session = Depends(get_db),
 ) -> InterviewContextResponse:
     """Read uploaded CV/JD files and return structured interview context only."""
-    try:
-        cv_bytes = await cv_file.read()
-        jd_bytes = await jd_file.read()
-        cv_text = CvIngestService.extract_text_from_file(
-            cv_file.filename or "cv",
-            cv_file.content_type,
-            cv_bytes,
-        )
-        jd_text = CvIngestService.extract_text_from_job_file(
-            jd_file.filename or "jd",
-            jd_file.content_type,
-            jd_bytes,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500, detail=f"Failed to read uploaded files: {exc}"
-        ) from exc
+    cv_bytes = await read_upload_limited(cv_file)
+    jd_bytes = await read_upload_limited(jd_file)
 
-    return _extract_context(db, cv_text, jd_text, jd_file.filename, allow_external_ai)
+    def _run_extract() -> InterviewContextResponse:
+        try:
+            cv_text = CvIngestService.extract_text_from_file(
+                cv_file.filename or "cv",
+                cv_file.content_type,
+                cv_bytes,
+            )
+            jd_text = CvIngestService.extract_text_from_job_file(
+                jd_file.filename or "jd",
+                jd_file.content_type,
+                jd_bytes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.error("Failed to read uploaded context files: %s", exc)
+            raise HTTPException(
+                status_code=500, detail="Failed to read uploaded files"
+            ) from exc
+
+        return _extract_context(db, cv_text, jd_text, jd_file.filename, allow_external_ai)
+
+    return await run_in_threadpool(_run_extract)
