@@ -22,7 +22,7 @@ async def read_upload_limited(
             limit_mb = max(1, round(max_bytes / (1024 * 1024)))
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"File size exceeds {limit_mb}MB limit",
+                detail=f"Tệp tải lên vượt quá giới hạn {limit_mb} MB.",
             )
         chunks.append(chunk)
     return b"".join(chunks)

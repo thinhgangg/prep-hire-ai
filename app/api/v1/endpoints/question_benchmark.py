@@ -1,6 +1,10 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
 
 from app.db.session import get_db
 from app.schemas.question_benchmark import (
@@ -108,7 +112,8 @@ def create_benchmark_case(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to create benchmark case: {exc}") from exc
+        logger.error("Failed to create benchmark case: %s", exc)
+        raise HTTPException(status_code=500, detail="Không thể tạo tình huống kiểm chuẩn lúc này.") from exc
     return _case_response(benchmark_case)
 
 
@@ -116,7 +121,7 @@ def create_benchmark_case(
 def get_benchmark_case(case_id: int, db: Session = Depends(get_db)) -> BenchmarkCaseResponse:
     benchmark_case = QuestionBenchmarkService.get_case(db, case_id)
     if not benchmark_case:
-        raise HTTPException(status_code=404, detail="Benchmark case not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy tình huống kiểm chuẩn.")
     return _case_response(benchmark_case)
 
 
@@ -136,7 +141,8 @@ def run_benchmark(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to run benchmark: {exc}") from exc
+        logger.error("Failed to run benchmark: %s", exc)
+        raise HTTPException(status_code=500, detail="Không thể chạy đánh giá kiểm chuẩn lúc này.") from exc
     return _run_response(run)
 
 
@@ -144,7 +150,7 @@ def run_benchmark(
 def get_blind_benchmark(run_id: str, db: Session = Depends(get_db)) -> BlindBenchmarkResponse:
     run = QuestionBenchmarkService.get_run(db, run_id)
     if not run:
-        raise HTTPException(status_code=404, detail="Benchmark run not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy lượt kiểm chuẩn.")
     benchmark_case = run.case
     return BlindBenchmarkResponse(
         run_id=run.run_id,
@@ -194,7 +200,8 @@ def create_question_annotation(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to save annotation: {exc}") from exc
+        logger.error("Failed to save annotation: %s", exc)
+        raise HTTPException(status_code=500, detail="Không thể lưu đánh giá lúc này.") from exc
     return QuestionQualityAnnotationResponse(
         annotation_id=annotation.annotation_id,
         output_id=annotation.output_id,
@@ -285,7 +292,7 @@ def get_blind_answer_sample(
 ) -> BlindAnswerSampleResponse:
     sample = WeakSupervisionService.get_answer_sample(db, sample_id)
     if not sample or sample.status != "success" or not sample.answer_text:
-        raise HTTPException(status_code=404, detail="Successful answer sample not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy mẫu câu trả lời.")
     output = sample.question_output
     benchmark_case = output.run.case
     return BlindAnswerSampleResponse(
@@ -362,7 +369,7 @@ def get_answer_sample_summary(
 ) -> AnswerSampleSummaryResponse:
     sample = WeakSupervisionService.get_answer_sample(db, sample_id)
     if not sample:
-        raise HTTPException(status_code=404, detail="Answer sample not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy mẫu câu trả lời.")
     consensus = WeakSupervisionService.answer_consensus(sample)
     return AnswerSampleSummaryResponse(
         sample_id=sample.sample_id,
@@ -376,7 +383,7 @@ def get_answer_sample_summary(
 def get_benchmark_summary(run_id: str, db: Session = Depends(get_db)) -> BenchmarkSummaryResponse:
     run = QuestionBenchmarkService.get_run(db, run_id)
     if not run:
-        raise HTTPException(status_code=404, detail="Benchmark run not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy lượt kiểm chuẩn.")
     summary = QuestionBenchmarkService.summarize_run(run)
     return BenchmarkSummaryResponse(
         run_id=run.run_id,

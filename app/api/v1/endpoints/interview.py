@@ -352,7 +352,7 @@ def _resolve_bound_user_id(actor: RequestActor, requested_user_id: int | None) -
         if actor.user_id is None and requested_user_id is not None:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Không thể chỉ định user_id khác với tài khoản đang đăng nhập.",
+                detail="Bạn không thể tạo phiên phỏng vấn cho tài khoản khác.",
             )
         return actor.user_id
     return requested_user_id if requested_user_id is not None else actor.user_id
@@ -399,7 +399,7 @@ async def create_session_from_upload(
 ) -> InterviewSessionResponse:
     normalized_language = (language or "vi").strip().lower()
     if normalized_language not in {"vi", "en"}:
-        raise HTTPException(status_code=400, detail="language must be 'vi' or 'en'")
+        raise HTTPException(status_code=400, detail="Ngôn ngữ phỏng vấn chỉ hỗ trợ Tiếng Việt hoặc Tiếng Anh.")
 
     bound_uid = _resolve_bound_user_id(actor, user_id)
     cv_bytes = await read_upload_limited(cv_file) if (cv_file and cv_file.filename) else None
@@ -428,7 +428,7 @@ async def create_session_from_upload(
         if not final_cv_text or len(final_cv_text) < 30:
             raise HTTPException(
                 status_code=400,
-                detail="Vui lòng tải lên file CV (PDF/DOCX/TXT) hoặc chọn một CV hợp lệ",
+                detail="Vui lòng tải lên tệp CV (PDF, DOCX, TXT) hoặc chọn một hồ sơ hợp lệ.",
             )
 
         final_jd_text = ""
@@ -486,7 +486,7 @@ async def create_session_from_upload(
         if not final_jd_text or len(final_jd_text) < 30:
             raise HTTPException(
                 status_code=400,
-                detail="Vui lòng chọn vị trí tuyển dụng hoặc nhập/tải lên mô tả công việc (JD)",
+                detail="Vui lòng chọn vị trí tuyển dụng hoặc nhập/tải lên mô tả công việc.",
             )
 
         try:
@@ -512,7 +512,7 @@ async def create_session_from_upload(
             db.rollback()
             logger.error("Failed to create upload interview session: %s", exc)
             raise HTTPException(
-                status_code=500, detail="Lỗi khởi tạo phiên phỏng vấn."
+                status_code=500, detail="Không thể khởi tạo phiên phỏng vấn lúc này. Vui lòng thử lại sau."
             ) from exc
 
         return _session_response(session, job=job_row)
@@ -550,8 +550,9 @@ def create_interview_session(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.error("Failed to create interview session: %s", exc)
         raise HTTPException(
-            status_code=500, detail=f"Failed to create interview session: {exc}"
+            status_code=500, detail="Không thể khởi tạo phiên phỏng vấn lúc này. Vui lòng thử lại sau."
         ) from exc
     return _session_response(session)
 
@@ -573,7 +574,7 @@ async def create_interview_session_from_cv_file(
 ) -> InterviewSessionResponse:
     normalized_language = language.strip().lower()
     if normalized_language not in {"vi", "en"}:
-        raise HTTPException(status_code=400, detail="language must be 'vi' or 'en'")
+        raise HTTPException(status_code=400, detail="Ngôn ngữ phỏng vấn chỉ hỗ trợ Tiếng Việt hoặc Tiếng Anh.")
 
     cv_bytes = await read_upload_limited(cv_file)
 
@@ -602,13 +603,13 @@ async def create_interview_session_from_cv_file(
             logger.error("Failed to create interview session from file: %s", exc)
             raise HTTPException(
                 status_code=500,
-                detail="Failed to create interview session",
+                detail="Không thể khởi tạo phiên phỏng vấn lúc này. Vui lòng thử lại sau.",
             ) from exc
         except Exception as exc:
             db.rollback()
             logger.error("Failed to read CV file: %s", exc)
             raise HTTPException(
-                status_code=500, detail="Failed to read CV file"
+                status_code=500, detail="Không thể đọc tệp CV. Vui lòng kiểm tra lại định dạng tệp."
             ) from exc
         return _session_response(session)
 
@@ -643,9 +644,10 @@ def create_synthetic_interview_session(
         )
     except (ValueError, SQLAlchemyError) as exc:
         db.rollback()
+        logger.error("Failed to create synthetic interview session: %s", exc)
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to create synthetic interview session: {exc}",
+            detail="Không thể tạo phiên phỏng vấn mẫu lúc này.",
         ) from exc
     return _session_response(session)
 
@@ -735,7 +737,7 @@ def get_interview_session(
 ) -> InterviewSessionResponse:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     assert_session_access(session, actor)
     _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
@@ -762,7 +764,7 @@ def delete_interview_session(
 ) -> dict:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     assert_session_access(session, actor)
     _assert_hr_session_job_access(db, session, actor)
 
@@ -790,7 +792,7 @@ def delete_interview_session(
         db.rollback()
         logger.error("Failed to delete interview session %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=500, detail="Failed to delete interview session"
+            status_code=500, detail="Không thể xóa phiên phỏng vấn lúc này. Vui lòng thử lại sau."
         ) from exc
     return {"status": "deleted", "session_id": session_id}
 
@@ -804,7 +806,7 @@ def submit_interview_answer(
 ) -> InterviewSessionResponse:
     existing = InterviewSessionService.get(db, session_id)
     if not existing:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     assert_session_access(existing, actor)
     _assert_hr_session_job_access(db, existing, actor)
 
@@ -820,7 +822,7 @@ def submit_interview_answer(
         db.rollback()
         logger.error("Failed to save interview answer for %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=500, detail="Failed to save interview answer"
+            status_code=500, detail="Không thể lưu câu trả lời lúc này. Vui lòng thử lại."
         ) from exc
     return _session_response(session)
 
@@ -839,7 +841,7 @@ def upsert_session_gaze_report(
 ) -> InterviewGazeReportResponse:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     assert_session_access(session, actor)
     _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
@@ -902,7 +904,7 @@ def upsert_session_gaze_report(
         db.rollback()
         logger.error("Failed to save gaze report for %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=500, detail="Failed to save gaze report"
+            status_code=500, detail="Không thể lưu báo cáo theo dõi hướng nhìn lúc này."
         ) from exc
     return _gaze_response(report)
 
@@ -915,7 +917,7 @@ def get_session_gaze_report(
 ) -> InterviewGazeReportResponse:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     assert_session_access(session, actor)
     _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
@@ -926,7 +928,7 @@ def get_session_gaze_report(
         .first()
     )
     if not report:
-        raise HTTPException(status_code=404, detail="Gaze report not found for this session")
+        raise HTTPException(status_code=404, detail="Không tìm thấy báo cáo theo dõi hướng nhìn cho phiên này.")
     return _gaze_response(report)
 
 
@@ -943,7 +945,7 @@ def get_session_review(
 ) -> InterviewReviewResponse:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     review = (
         db.query(InterviewReview)
         .filter(InterviewReview.session_id == session_id)
@@ -968,7 +970,7 @@ def upsert_session_review(
 ) -> InterviewReviewResponse:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
 
@@ -1015,8 +1017,9 @@ def upsert_session_review(
         db.refresh(review)
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.error("Failed to save HR review for %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=500, detail=f"Failed to save HR review: {exc}"
+            status_code=500, detail="Không thể lưu đánh giá tuyển dụng lúc này. Vui lòng thử lại sau."
         ) from exc
     return _review_response(review, session_id)
 
@@ -1037,7 +1040,7 @@ def create_interview_evidence_summary(
 ) -> InterviewEvidenceSummaryResponse:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     assert_session_access(session, actor)
     _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
@@ -1048,7 +1051,7 @@ def create_interview_evidence_summary(
         logger.error("Failed to aggregate interview evidence for %s: %s", session_id, exc)
         raise HTTPException(
             status_code=500,
-            detail="Failed to aggregate interview evidence",
+            detail="Không thể tổng hợp bằng chứng phỏng vấn lúc này.",
         ) from exc
     return _evidence_summary_response(summary)
 
@@ -1064,13 +1067,13 @@ def get_interview_evidence_summary(
 ) -> InterviewEvidenceSummaryResponse:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     assert_session_access(session, actor)
     _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
     summary = InterviewEvidenceSummaryService.get(db, session_id)
     if not summary:
-        raise HTTPException(status_code=404, detail="Interview evidence summary not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy bảng tổng hợp bằng chứng phỏng vấn.")
     return _evidence_summary_response(summary)
 
 
@@ -1087,7 +1090,7 @@ def evaluate_candidate(
 ) -> CandidateEvaluationResponse:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     assert_session_access(session, actor)
     _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
@@ -1100,12 +1103,12 @@ def evaluate_candidate(
     except RuntimeError as exc:
         db.rollback()
         logger.error("Evaluation runtime error for %s: %s", session_id, exc)
-        raise HTTPException(status_code=502, detail="AI evaluation service failed") from exc
+        raise HTTPException(status_code=502, detail="Dịch vụ chấm điểm AI tạm thời gián đoạn. Vui lòng thử lại sau.") from exc
     except SQLAlchemyError as exc:
         db.rollback()
         logger.error("Failed to save candidate evaluation for %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=500, detail="Failed to save candidate evaluation"
+            status_code=500, detail="Không thể lưu kết quả đánh giá ứng viên lúc này."
         ) from exc
     return _evaluation_response(evaluation)
 
@@ -1121,7 +1124,7 @@ def list_candidate_evaluations(
 ) -> list[CandidateEvaluationResponse]:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     assert_session_access(session, actor)
     _assert_hr_session_job_access(db, session, actor)
     _ensure_gaze_and_review_tables(db)
@@ -1143,7 +1146,7 @@ def save_expert_annotation(
 ) -> ExpertAnnotationResponse:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     _assert_hr_session_job_access(db, session, actor)
     try:
         annotation = ExpertConsensusService.create_annotation(
@@ -1161,7 +1164,7 @@ def save_expert_annotation(
         db.rollback()
         logger.error("Failed to save expert annotation for %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=500, detail="Failed to save expert annotation"
+            status_code=500, detail="Không thể lưu ghi chú chuyên gia lúc này."
         ) from exc
     return _annotation_response(annotation)
 
@@ -1177,7 +1180,7 @@ def get_expert_consensus(
 ) -> ExpertConsensusResponse:
     session = InterviewSessionService.get(db, session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
     _assert_hr_session_job_access(db, session, actor)
     annotations = ExpertConsensusService.list_annotations(db, session_id)
     result = ExpertConsensusService.consensus_from_annotations(annotations)
@@ -1268,7 +1271,7 @@ async def extract_interview_context_files(
         except Exception as exc:
             logger.error("Failed to read uploaded context files: %s", exc)
             raise HTTPException(
-                status_code=500, detail="Failed to read uploaded files"
+                status_code=500, detail="Không thể đọc tệp tải lên. Vui lòng kiểm tra lại định dạng tệp."
             ) from exc
 
         return _extract_context(db, cv_text, jd_text, jd_file.filename, allow_external_ai)

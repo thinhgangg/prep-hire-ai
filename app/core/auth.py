@@ -60,13 +60,13 @@ def _decode_jwt(token: str) -> dict:
             if payload.get("typ") == "refresh":
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Không thể sử dụng refresh token để truy cập API.",
+                    detail="Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại.",
                 )
             return payload
         except jwt.ExpiredSignatureError as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Phiên đăng nhập đã hết hạn.",
+                detail="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
             ) from exc
         except HTTPException:
             raise
@@ -74,7 +74,7 @@ def _decode_jwt(token: str) -> dict:
             last_err = exc
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Token xác thực không hợp lệ.",
+        detail="Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại.",
     ) from last_err
 
 
@@ -112,7 +112,7 @@ def get_request_actor(
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Yêu cầu xác thực để truy cập AI service.",
+        detail="Vui lòng đăng nhập để tiếp tục.",
     )
 
 

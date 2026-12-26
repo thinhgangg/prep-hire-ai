@@ -105,7 +105,7 @@ def _parse_enum(enum_cls, value: Optional[str], default=None):
             return member
     raise HTTPException(
         status_code=400,
-        detail=f"Giá trị không hợp lệ cho {enum_cls.__name__}: {raw}",
+        detail="Giá trị lựa chọn không hợp lệ. Vui lòng kiểm tra lại.",
     )
 
 
@@ -238,7 +238,11 @@ def crawl_job_api(
         job = CrawlerService.crawl_job(db, url)
         return {"status": "success", "job": job}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+        logger.error("Failed to crawl job %s: %s", url, e)
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể thu thập tin tuyển dụng lúc này. Vui lòng thử lại sau.",
+        ) from e
 
 
 @router.post("/crawl-batch")
@@ -249,7 +253,7 @@ def crawl_jobs_batch_api(
 ):
     urls = _normalize_batch_urls(payload)
     if not urls:
-        raise HTTPException(status_code=400, detail="Danh sách urls không được rỗng")
+        raise HTTPException(status_code=400, detail="Danh sách đường dẫn tin tuyển dụng không được để trống.")
 
     try:
         results = CrawlerService.crawl_jobs(db, urls)
@@ -262,7 +266,11 @@ def crawl_jobs_batch_api(
             "results": results,
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+        logger.error("Failed to crawl batch jobs: %s", e)
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể thu thập danh sách tin tuyển dụng lúc này. Vui lòng thử lại sau.",
+        ) from e
 
 
 @router.get("/")
@@ -482,7 +490,7 @@ def update_job(
     _ensure_job_columns(db)
     job = db.query(Job).options(joinedload(Job.company)).filter(Job.job_id == job_id).first()
     if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy vị trí tuyển dụng.")
     _assert_job_ownership(job, actor)
 
     if payload.company_name is not None:
@@ -536,7 +544,7 @@ def delete_job(
     _ensure_job_columns(db)
     job = db.query(Job).filter(Job.job_id == job_id).first()
     if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy vị trí tuyển dụng.")
     _assert_job_ownership(job, actor)
     try:
         # Nullify non-cascading cv_analysis_results references before deletion
@@ -576,7 +584,7 @@ def get_job_detail(
         .first()
     )
     if not job or (not actor.is_staff and job.status != JobStatus.active):
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy vị trí tuyển dụng.")
 
     return {
         "job_id": job.job_id,
@@ -619,7 +627,7 @@ def get_job_report(
     _ensure_job_columns(db)
     job = db.query(Job).options(joinedload(Job.company)).filter(Job.job_id == job_id).first()
     if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy vị trí tuyển dụng.")
     _assert_job_ownership(job, actor)
 
     sessions = (
@@ -730,7 +738,7 @@ def get_job_skills(
         .first()
     )
     if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy vị trí tuyển dụng.")
 
     items = []
     for item in job.job_skills:

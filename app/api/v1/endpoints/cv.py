@@ -569,7 +569,11 @@ def _run_analysis(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to process CV: {exc}") from exc
+        logger.error("Failed to process CV: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể xử lý hồ sơ CV lúc này. Vui lòng thử lại sau.",
+        ) from exc
 
     analysis_payload = GapAnalysisRequest(
         cv_skills=extracted.cv_skills,
@@ -704,7 +708,7 @@ def _run_uploaded_jd_analysis(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.error("Failed to process uploaded CV/JD: %s", exc)
-        raise HTTPException(status_code=500, detail="Failed to process uploaded CV/JD") from exc
+        raise HTTPException(status_code=500, detail="Không thể xử lý hồ sơ CV hoặc mô tả công việc. Vui lòng thử lại sau.") from exc
     rule_title = CvIngestService._infer_job_title(jd_text, jd_filename)
     cleaned_title = _clean_job_title(ai_job.get("title"), jd_text, rule_title)
     company_name = _clean_company_name(ai_job.get("company_name"), jd_text)
@@ -868,7 +872,11 @@ def _run_uploaded_jd_analysis(
         )
     except SQLAlchemyError as exc:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to save uploaded job analysis: {exc}") from exc
+        logger.error("Failed to save uploaded job analysis: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể lưu kết quả phân tích. Vui lòng thử lại sau.",
+        ) from exc
 
     return CvIngestResponse(
         analysis_result_id=analysis_result.analysis_id,
@@ -913,13 +921,13 @@ async def ingest_cv_file(
     db: Session = Depends(get_db),
 ) -> CvIngestResponse:
     if not job_id and not job_url:
-        raise HTTPException(status_code=400, detail="Either job_id or job_url is required")
+        raise HTTPException(status_code=400, detail="Vui lòng chọn vị trí tuyển dụng hoặc nhập đường dẫn tin tuyển dụng.")
 
     if timeframe_weeks < 0:
-        raise HTTPException(status_code=400, detail="timeframe_weeks must be >= 0 (0 means unlimited)")
+        raise HTTPException(status_code=400, detail="Số tuần lộ trình phải lớn hơn hoặc bằng 0.")
 
     if max_skills_per_phase < 1 or max_skills_per_phase > 5:
-        raise HTTPException(status_code=400, detail="max_skills_per_phase must be between 1 and 5")
+        raise HTTPException(status_code=400, detail="Số kỹ năng mỗi giai đoạn phải từ 1 đến 5.")
 
     bound_uid = actor.user_id if not actor.is_staff else (user_id if user_id is not None else actor.user_id)
     file_bytes = await read_upload_limited(cv_file)
@@ -934,7 +942,7 @@ async def ingest_cv_file(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.error("Failed to read CV file: %s", exc)
-        raise HTTPException(status_code=500, detail="Failed to read CV file") from exc
+        raise HTTPException(status_code=500, detail="Không thể đọc tệp CV. Vui lòng kiểm tra lại định dạng tệp.") from exc
 
     return await run_in_threadpool(
         _run_analysis,
@@ -963,7 +971,7 @@ async def scan_cv_with_uploaded_jd(
     db: Session = Depends(get_db),
 ) -> CvIngestResponse:
     if not cv_file and not (cv_text and cv_text.strip()):
-        raise HTTPException(status_code=400, detail="Provide cv_file or cv_text")
+        raise HTTPException(status_code=400, detail="Vui lòng tải lên tệp CV hoặc nhập nội dung hồ sơ.")
 
     uploaded_jd_files = [
         item
@@ -974,13 +982,13 @@ async def scan_cv_with_uploaded_jd(
         uploaded_jd_files.insert(0, jd_file)
 
     if not uploaded_jd_files and not (jd_text and jd_text.strip()):
-        raise HTTPException(status_code=400, detail="Provide jd_file or jd_text")
+        raise HTTPException(status_code=400, detail="Vui lòng tải lên tệp mô tả công việc hoặc nhập nội dung mô tả.")
 
     if timeframe_weeks < 0:
-        raise HTTPException(status_code=400, detail="timeframe_weeks must be >= 0 (0 means unlimited)")
+        raise HTTPException(status_code=400, detail="Số tuần lộ trình phải lớn hơn hoặc bằng 0.")
 
     if max_skills_per_phase < 1 or max_skills_per_phase > 5:
-        raise HTTPException(status_code=400, detail="max_skills_per_phase must be between 1 and 5")
+        raise HTTPException(status_code=400, detail="Số kỹ năng mỗi giai đoạn phải từ 1 đến 5.")
 
     cv_bytes = await read_upload_limited(cv_file) if cv_file else None
     jd_file_blobs: list[tuple[str, str | None, bytes]] = []
@@ -1019,7 +1027,7 @@ async def scan_cv_with_uploaded_jd(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             logger.error("Failed to read uploaded CV/JD file: %s", exc)
-            raise HTTPException(status_code=500, detail="Failed to read uploaded file") from exc
+            raise HTTPException(status_code=500, detail="Không thể đọc tệp tải lên. Vui lòng kiểm tra lại định dạng tệp.") from exc
 
         return _run_uploaded_jd_analysis(
             db=db,
@@ -1088,7 +1096,7 @@ def get_analysis_result(
         .first()
     )
     if not row:
-        raise HTTPException(status_code=404, detail="Analysis result not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy kết quả phân tích.")
 
     return CvIngestResponse(
         analysis_result_id=row.analysis_id,
