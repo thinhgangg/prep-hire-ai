@@ -912,8 +912,14 @@ class InterviewSessionService:
         return session
 
     @staticmethod
-    def list_for_user(db: Session, user_id: int, limit: int = 30) -> list[InterviewSession]:
-        return (
+    def list_for_user(
+        db: Session,
+        user_id: int,
+        limit: int = 30,
+        offset: int = 0,
+        source_job_ids: set[int] | None = None,
+    ) -> list[InterviewSession]:
+        query = (
             db.query(InterviewSession)
             .options(
                 defer(InterviewSession.cv_text),
@@ -923,23 +929,39 @@ class InterviewSessionService:
                 ),
             )
             .filter(InterviewSession.user_id == user_id)
-            .order_by(InterviewSession.created_at.desc())
-            .limit(limit)
+        )
+        if source_job_ids is not None:
+            if not source_job_ids:
+                return []
+            query = query.filter(InterviewSession.source_job_id.in_(source_job_ids))
+        return (
+            query.order_by(InterviewSession.created_at.desc())
+            .offset(max(0, offset))
+            .limit(max(1, min(limit, 200)))
             .all()
         )
 
     @staticmethod
-    def list_all(db: Session, limit: int = 100) -> list[InterviewSession]:
+    def list_all(
+        db: Session,
+        limit: int = 100,
+        offset: int = 0,
+        source_job_ids: set[int] | None = None,
+    ) -> list[InterviewSession]:
+        query = db.query(InterviewSession).options(
+            defer(InterviewSession.cv_text),
+            defer(InterviewSession.jd_text),
+            selectinload(InterviewSession.turns).defer(
+                InterviewTurn.question_candidates_json
+            ),
+        )
+        if source_job_ids is not None:
+            if not source_job_ids:
+                return []
+            query = query.filter(InterviewSession.source_job_id.in_(source_job_ids))
         return (
-            db.query(InterviewSession)
-            .options(
-                defer(InterviewSession.cv_text),
-                defer(InterviewSession.jd_text),
-                selectinload(InterviewSession.turns).defer(
-                    InterviewTurn.question_candidates_json
-                ),
-            )
-            .order_by(InterviewSession.created_at.desc())
+            query.order_by(InterviewSession.created_at.desc())
+            .offset(max(0, offset))
             .limit(max(1, min(limit, 200)))
             .all()
         )
@@ -962,16 +984,50 @@ class InterviewSessionService:
             raise ValueError("The interview answer is empty")
         if normalized is None and turn_index is None:
             raise ValueError("The question index is required when skipping")
+
+        # Phase 1: Unlocked snapshot read so external LLM calls never hold DB row locks.
+        snapshot = InterviewSessionService.get(db, session_id, lock=False)
+        if not snapshot:
+            raise ValueError("Interview session not found")
+        if snapshot.status != "active":
+            raise ValueError("Interview session is already completed")
+        if turn_index is not None and turn_index != snapshot.current_turn_index:
+            raise ValueError("The interview question has already changed")
+
+        snap_turn = next(
+            (turn for turn in snapshot.turns if turn.turn_index == snapshot.current_turn_index),
+            None,
+        )
+        if not snap_turn or snap_turn.answer_text is not None:
+            raise ValueError("The current interview question cannot accept an answer")
+
+        expected_turn_index = snapshot.current_turn_index
+        next_index = snap_turn.turn_index + 1
+        precomputed_next_turn: InterviewTurn | None = None
+
+        if next_index < snapshot.max_questions:
+            # Build temporary in-memory view including the submitted answer for prompt history
+            snap_turn_original_answer = snap_turn.answer_text
+            if normalized is not None:
+                snap_turn.answer_text = normalized
+            try:
+                precomputed_next_turn = InterviewSessionService.new_turn(snapshot, next_index)
+            finally:
+                snap_turn.answer_text = snap_turn_original_answer
+            db.rollback()
+
+        # Phase 2: Short locked transaction to persist answer + precomputed next turn atomically.
         session = InterviewSessionService.get(db, session_id, lock=True)
         if not session:
             raise ValueError("Interview session not found")
         if session.status != "active":
             raise ValueError("Interview session is already completed")
-        if turn_index is not None and turn_index != session.current_turn_index:
+        if session.current_turn_index != expected_turn_index:
             raise ValueError("The interview question has already changed")
 
         current_turn = next(
-            (turn for turn in session.turns if turn.turn_index == session.current_turn_index), None
+            (turn for turn in session.turns if turn.turn_index == session.current_turn_index),
+            None,
         )
         if not current_turn or current_turn.answer_text is not None:
             raise ValueError("The current interview question cannot accept an answer")
@@ -984,15 +1040,15 @@ class InterviewSessionService:
             InterviewSessionService._score_turn_answer(
                 session, current_turn, normalized, history_before_answer
             )
-        next_index = current_turn.turn_index + 1
 
         if next_index >= session.max_questions:
             session.status = "completed"
             session.current_stage = "completed"
             session.completed_at = datetime.now(timezone.utc)
         else:
-            db.flush()
-            next_turn = InterviewSessionService.new_turn(session, next_index)
+            next_turn = precomputed_next_turn or InterviewSessionService.new_turn(
+                session, next_index
+            )
             tts_prewarm_service.prewarm(next_turn.question_text)
             session.turns.append(next_turn)
             session.current_turn_index = next_index

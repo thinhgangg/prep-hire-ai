@@ -74,3 +74,8 @@ data/research/weak_supervision_*/splits/*.csv
 data/research/generation_checkpoint.json
 data/research/generation_checkpoint.json.tmp
 data/research/*.joblib
+
+# Database dumps & crawl captures
+backup.sql
+topdev_html.txt
+

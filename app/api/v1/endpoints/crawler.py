@@ -1,15 +1,21 @@
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, text
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from app.core.auth import RequestActor, get_request_actor, require_staff
+from app.core.uploads import read_upload_limited
 from app.db.session import get_db
+
+logger = logging.getLogger(__name__)
 from app.models.company import Company
 from app.models.interview_gaze_report import InterviewGazeReport
 from app.models.interview_review import InterviewReview
@@ -26,24 +32,16 @@ _job_columns_ensured = False
 
 
 def _ensure_job_columns(db: Session) -> None:
+    """No-op on production PostgreSQL (managed via Alembic); avoids ACCESS EXCLUSIVE locks."""
     global _job_columns_ensured
     if _job_columns_ensured:
         return
-    try:
-        db.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER"))
-        db.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS interview_max_questions INTEGER NOT NULL DEFAULT 8"))
-        db.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS interview_time_limit_sec INTEGER NOT NULL DEFAULT 120"))
-        db.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS gaze_tracking_enabled BOOLEAN NOT NULL DEFAULT TRUE"))
-        db.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 0"))
-        db.commit()
-    except Exception:
-        db.rollback()
     _job_columns_ensured = True
 
 
 def _assert_job_ownership(job: Job, actor: RequestActor) -> None:
-    if actor.role.upper() == "HR" and actor.user_id is not None:
-        if job.created_by_user_id is not None and job.created_by_user_id != actor.user_id:
+    if actor.role.upper() == "HR":
+        if actor.user_id is None or job.created_by_user_id != actor.user_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Bạn chỉ có quyền thao tác trên tin tuyển dụng do mình tạo.",
@@ -107,7 +105,7 @@ def _parse_enum(enum_cls, value: Optional[str], default=None):
             return member
     raise HTTPException(
         status_code=400,
-        detail=f"Giá trị không hợp lệ cho {enum_cls.__name__}: {raw}",
+        detail="Giá trị lựa chọn không hợp lệ. Vui lòng kiểm tra lại.",
     )
 
 
@@ -240,7 +238,11 @@ def crawl_job_api(
         job = CrawlerService.crawl_job(db, url)
         return {"status": "success", "job": job}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+        logger.error("Failed to crawl job %s: %s", url, e)
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể thu thập tin tuyển dụng lúc này. Vui lòng thử lại sau.",
+        ) from e
 
 
 @router.post("/crawl-batch")
@@ -251,7 +253,7 @@ def crawl_jobs_batch_api(
 ):
     urls = _normalize_batch_urls(payload)
     if not urls:
-        raise HTTPException(status_code=400, detail="Danh sách urls không được rỗng")
+        raise HTTPException(status_code=400, detail="Danh sách đường dẫn tin tuyển dụng không được để trống.")
 
     try:
         results = CrawlerService.crawl_jobs(db, urls)
@@ -264,28 +266,34 @@ def crawl_jobs_batch_api(
             "results": results,
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+        logger.error("Failed to crawl batch jobs: %s", e)
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể thu thập danh sách tin tuyển dụng lúc này. Vui lòng thử lại sau.",
+        ) from e
 
 
 @router.get("/")
 def list_jobs(
-    limit: int = 50,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     status_filter: Optional[str] = None,
     mine_only: bool = False,
     actor: RequestActor = Depends(get_request_actor),
     db: Session = Depends(get_db),
 ):
-    _ensure_job_columns(db)
     query = db.query(Job).options(
         joinedload(Job.company),
-        joinedload(Job.job_skills).joinedload(JobSkill.skill),
+        selectinload(Job.job_skills).joinedload(JobSkill.skill),
     )
     if mine_only and actor.role.upper() == "HR" and actor.user_id is not None:
         query = query.filter(Job.created_by_user_id == actor.user_id)
-    if status_filter:
+    if not actor.is_staff:
+        query = query.filter(Job.status == JobStatus.active)
+    elif status_filter:
         parsed_status = _parse_enum(JobStatus, status_filter)
         query = query.filter(Job.status == parsed_status)
-    jobs = query.order_by(desc(Job.scraped_at)).limit(max(1, min(limit, 200))).all()
+    jobs = query.order_by(desc(Job.scraped_at)).offset(offset).limit(limit).all()
     return {
         "total": len(jobs),
         "jobs": [_serialize_job_summary(job) for job in jobs],
@@ -380,13 +388,13 @@ async def upload_job_file(
     db: Session = Depends(get_db),
 ):
     """HR / Admin uploads a JD file (PDF, DOCX, TXT, MD); extracts metadata & skills into Jobs."""
-    _ensure_job_columns(db)
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file)
     try:
-        extracted_text = CvIngestService.extract_text_from_file(
-            filename=file.filename or "jd.txt",
-            content_type=file.content_type,
-            file_bytes=file_bytes,
+        extracted_text = await run_in_threadpool(
+            CvIngestService.extract_text_from_file,
+            file.filename or "jd.txt",
+            file.content_type,
+            file_bytes,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -398,14 +406,17 @@ async def upload_job_file(
             detail="Nội dung file JD quá ngắn hoặc không trích xuất được văn bản (tối thiểu 30 ký tự).",
         )
 
-    try:
-        job_ctx = CvIngestService.build_uploaded_job_context(
-            db, cleaned_text, filename=file.filename, use_ai=True
-        )
-    except Exception:
-        job_ctx = CvIngestService.build_uploaded_job_context(
-            db, cleaned_text, filename=file.filename, use_ai=False
-        )
+    def _build_ctx():
+        try:
+            return CvIngestService.build_uploaded_job_context(
+                db, cleaned_text, filename=file.filename, use_ai=True
+            )
+        except Exception:
+            return CvIngestService.build_uploaded_job_context(
+                db, cleaned_text, filename=file.filename, use_ai=False
+            )
+
+    job_ctx = await run_in_threadpool(_build_ctx)
 
     sections = CvIngestService.extract_uploaded_job_sections(cleaned_text)
     resolved_title = (
@@ -479,7 +490,7 @@ def update_job(
     _ensure_job_columns(db)
     job = db.query(Job).options(joinedload(Job.company)).filter(Job.job_id == job_id).first()
     if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy vị trí tuyển dụng.")
     _assert_job_ownership(job, actor)
 
     if payload.company_name is not None:
@@ -533,22 +544,47 @@ def delete_job(
     _ensure_job_columns(db)
     job = db.query(Job).filter(Job.job_id == job_id).first()
     if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy vị trí tuyển dụng.")
     _assert_job_ownership(job, actor)
-    db.delete(job)
-    db.commit()
+    try:
+        # Nullify non-cascading cv_analysis_results references before deletion
+        from app.models.cv_analysis_result import CvAnalysisResult
+
+        db.query(CvAnalysisResult).filter(
+            CvAnalysisResult.job_job_id == job_id
+        ).update({CvAnalysisResult.job_job_id: None}, synchronize_session=False)
+        db.query(JobSkill).filter(JobSkill.job_job_id == job_id).delete(
+            synchronize_session=False
+        )
+        db.delete(job)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        logger.error("Failed to delete job %s due to FK constraint: %s", job_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Không thể xóa tin tuyển dụng đang được liên kết dữ liệu.",
+        ) from exc
     return {"status": "deleted", "job_id": job_id}
 
 
 @router.get("/{job_id}")
 def get_job_detail(
     job_id: int,
-    _: RequestActor = Depends(get_request_actor),
+    actor: RequestActor = Depends(get_request_actor),
     db: Session = Depends(get_db),
 ):
-    job = db.query(Job).options(joinedload(Job.company)).filter(Job.job_id == job_id).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = (
+        db.query(Job)
+        .options(
+            joinedload(Job.company),
+            selectinload(Job.job_skills).joinedload(JobSkill.skill),
+        )
+        .filter(Job.job_id == job_id)
+        .first()
+    )
+    if not job or (not actor.is_staff and job.status != JobStatus.active):
+        raise HTTPException(status_code=404, detail="Không tìm thấy vị trí tuyển dụng.")
 
     return {
         "job_id": job.job_id,
@@ -591,11 +627,12 @@ def get_job_report(
     _ensure_job_columns(db)
     job = db.query(Job).options(joinedload(Job.company)).filter(Job.job_id == job_id).first()
     if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy vị trí tuyển dụng.")
     _assert_job_ownership(job, actor)
 
     sessions = (
         db.query(InterviewSession)
+        .options(selectinload(InterviewSession.turns))
         .filter(InterviewSession.source_job_id == job_id)
         .order_by(desc(InterviewSession.created_at))
         .all()
@@ -636,7 +673,7 @@ def get_job_report(
 
         turn_scores: list[float] = []
         for t in (s.turns or []):
-            ev = t.answer_evidence_json or {}
+            ev = t.answer_scores_json or {}
             sc = ev.get("scores") or ev.get("applicable_scores") or {}
             if isinstance(sc, dict) and sc:
                 vals = [float(v) for v in sc.values() if isinstance(v, (int, float))]
@@ -694,26 +731,31 @@ def get_job_skills(
     _: RequestActor = Depends(get_request_actor),
     db: Session = Depends(get_db),
 ):
-    job = db.query(Job).filter(Job.job_id == job_id).first()
+    job = (
+        db.query(Job)
+        .options(selectinload(Job.job_skills).joinedload(JobSkill.skill))
+        .filter(Job.job_id == job_id)
+        .first()
+    )
     if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy vị trí tuyển dụng.")
 
     items = []
     for item in job.job_skills:
         if not item.skill or not item.skill.name:
             continue
+        imp = float(item.importance or 0)
+        if imp > 1.0:
+            # Tier scale: 3.0=core, 2.0=important, 1.0=nice-to-have
+            req_prof = 0.8 if imp >= 3.0 else 0.65 if imp >= 2.0 else 0.5
+        else:
+            req_prof = 0.8 if imp >= 0.8 else 0.65 if imp >= 0.5 else 0.5
         items.append(
             {
                 "skill_id": item.skill.skill_id,
                 "skill_name": item.skill.name,
                 "importance": item.importance,
-                "required_proficiency": (
-                    0.8
-                    if (item.importance or 0) >= 0.8
-                    else 0.65
-                    if (item.importance or 0) >= 0.5
-                    else 0.5
-                ),
+                "required_proficiency": req_prof,
                 "evidence_snippet": item.evidence_snippet,
             }
         )

@@ -4,20 +4,30 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --timeout-graceful-shutdown 30
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
       - key: DEBUG
         value: "false"
+      - key: AUTH_ENFORCED
+        value: "true"
       - key: DATABASE_URL
         sync: false
+      - key: DIRECT_URL
+        sync: false
       - key: JWT_ACCESS_SECRET
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: INTERNAL_SERVICE_SECRET
         sync: false
       - key: JWT_ACCESS_EXPIRES_IN
         value: 1h
       - key: CORS_ORIGINS
+        sync: false
+      - key: GEMINI_API_KEY
         sync: false
       - key: GROQ_API_KEY
         sync: false
@@ -26,4 +36,6 @@ services:
       - key: CV_AI_ENRICHMENT_ENABLED
         value: "true"
       - key: INTERVIEW_MULTI_PROVIDER_ENABLED
+        value: "false"
+      - key: TTS_PREWARM_ENABLED
         value: "false"

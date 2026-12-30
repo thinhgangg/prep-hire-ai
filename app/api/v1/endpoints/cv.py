@@ -1,15 +1,24 @@
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy import desc, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
+from starlette.concurrency import run_in_threadpool
+from functools import lru_cache
 from pathlib import Path
 from datetime import date
 import json
+import logging
 import re
+import threading
+import time
 
+from app.core.auth import RequestActor, get_request_actor, require_staff
+from app.core.uploads import read_upload_limited
 from app.db.base_class import Base
 from app.db.session import engine
 from app.db.session import get_db
+
+logger = logging.getLogger(__name__)
 from app.models.cv_analysis_result import CvAnalysisResult
 from app.models.cv_skill import CvSkill
 from app.models.job_upload import JobUpload
@@ -250,60 +259,41 @@ _analysis_table_ensured = False
 
 
 def _ensure_analysis_table() -> None:
+    """Schema is managed via Alembic migrations; avoid per-request DDL and session-level timeouts."""
     global _analysis_table_ensured
     if _analysis_table_ensured:
         return
     _analysis_table_ensured = True
-    try:
-        Base.metadata.create_all(
-            bind=engine,
-            tables=[
-                CvAnalysisResult.__table__,
-                CvSkill.__table__,
-                JobUpload.__table__,
-                SkillGap.__table__,
-            ],
-        )
-        with engine.begin() as connection:
-            connection.execute(text("SET statement_timeout = 3000"))
-            connection.execute(text("ALTER TABLE cv_analysis_results ADD COLUMN IF NOT EXISTS ai_review_json JSON"))
-            connection.execute(text("ALTER TABLE cv_analysis_results ADD COLUMN IF NOT EXISTS job_upload_id INTEGER"))
-            connection.execute(text("ALTER TABLE cv_analysis_results ALTER COLUMN job_job_id DROP NOT NULL"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS company_name VARCHAR(255)"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS level VARCHAR(50)"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS employment_type VARCHAR(50)"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS experience VARCHAR(50)"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS application_deadline DATE"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS location VARCHAR(255)"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS salary_min INTEGER"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS salary_max INTEGER"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS currency VARCHAR(10)"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS description_raw TEXT"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS description_clean TEXT"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS role_responsibilities TEXT"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS skills_qualifications TEXT"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS benefits TEXT"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS source_url VARCHAR(1000)"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS source_site VARCHAR(100)"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS posted_at TIMESTAMP WITH TIME ZONE"))
-            connection.execute(text("ALTER TABLE job_uploads ADD COLUMN IF NOT EXISTS status VARCHAR(50)"))
-    except Exception as exc:
-        print(f"[WARN] _ensure_analysis_table non-fatal schema check: {exc}")
 
 
 _skill_lookup_cache: tuple[dict[str, int], dict[str, int]] | None = None
+_skill_lookup_cached_at: float = 0.0
+_skill_lookup_lock = threading.Lock()
+_SKILL_LOOKUP_TTL_SECONDS = 300.0
+
+
+def invalidate_skill_lookup_cache() -> None:
+    global _skill_lookup_cache, _skill_lookup_cached_at
+    with _skill_lookup_lock:
+        _skill_lookup_cache = None
+        _skill_lookup_cached_at = 0.0
 
 
 def _build_skill_lookup(db: Session) -> tuple[dict[str, int], dict[str, int]]:
-    global _skill_lookup_cache
-    if _skill_lookup_cache is not None:
-        return _skill_lookup_cache
+    global _skill_lookup_cache, _skill_lookup_cached_at
+    now = time.monotonic()
+    with _skill_lookup_lock:
+        if (
+            _skill_lookup_cache is not None
+            and (now - _skill_lookup_cached_at) < _SKILL_LOOKUP_TTL_SECONDS
+        ):
+            return _skill_lookup_cache
 
     try:
         skills = db.query(Skill.skill_id, Skill.name, Skill.aliases).all()
     except Exception as exc:
         db.rollback()
-        print(f"[WARN] _build_skill_lookup fallback: {exc}")
+        logger.warning("_build_skill_lookup fallback: %s", exc)
         skills = []
 
     by_name: dict[str, int] = {}
@@ -323,7 +313,9 @@ def _build_skill_lookup(db: Session) -> tuple[dict[str, int], dict[str, int]]:
                 by_alias[alias_key] = s_id
 
     if by_name or by_alias:
-        _skill_lookup_cache = (by_name, by_alias)
+        with _skill_lookup_lock:
+            _skill_lookup_cache = (by_name, by_alias)
+            _skill_lookup_cached_at = time.monotonic()
     return by_name, by_alias
 
 
@@ -348,24 +340,25 @@ def _weak_gap_priority(gap: float, current_proficiency: float, required_proficie
     return round(max(0.35, min(0.95, base_score + required_bonus - current_penalty)), 3)
 
 
-def _load_skill_groups() -> list[set[str]]:
+@lru_cache(maxsize=1)
+def _load_skill_groups() -> tuple[frozenset[str], ...]:
     try:
         if not _RELATION_FILE.exists():
-            return []
+            return ()
         payload = json.loads(_RELATION_FILE.read_text(encoding="utf-8"))
     except Exception:
-        return []
+        return ()
 
-    groups: list[set[str]] = []
+    groups: list[frozenset[str]] = []
     for item in payload.get("groups", []):
-        skills = {
+        skills = frozenset(
             normalize_skill_key(name)
             for name in item.get("skills", [])
             if normalize_skill_key(name)
-        }
+        )
         if len(skills) >= 2:
             groups.append(skills)
-    return groups
+    return tuple(groups)
 
 
 def _build_duration_and_resource_index(db: Session) -> tuple[dict[str, int], dict[str, list[ResourceInput]]]:
@@ -576,7 +569,11 @@ def _run_analysis(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to process CV: {exc}") from exc
+        logger.error("Failed to process CV: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể xử lý hồ sơ CV lúc này. Vui lòng thử lại sau.",
+        ) from exc
 
     analysis_payload = GapAnalysisRequest(
         cv_skills=extracted.cv_skills,
@@ -704,13 +701,14 @@ def _run_uploaded_jd_analysis(
 ) -> CvIngestResponse:
     try:
         extracted = CvIngestService.extract_profile(db, cv_text)
-        job_context = CvIngestService.build_uploaded_job_context(db, jd_text, jd_filename)
+        job_context, ai_job = CvIngestService.build_uploaded_job_context_with_meta(
+            db, jd_text, jd_filename
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to process uploaded CV/JD: {exc}") from exc
-
-    ai_job = CvIngestService._last_uploaded_job_ai_payload or {}
+        logger.error("Failed to process uploaded CV/JD: %s", exc)
+        raise HTTPException(status_code=500, detail="Không thể xử lý hồ sơ CV hoặc mô tả công việc. Vui lòng thử lại sau.") from exc
     rule_title = CvIngestService._infer_job_title(jd_text, jd_filename)
     cleaned_title = _clean_job_title(ai_job.get("title"), jd_text, rule_title)
     company_name = _clean_company_name(ai_job.get("company_name"), jd_text)
@@ -874,7 +872,11 @@ def _run_uploaded_jd_analysis(
         )
     except SQLAlchemyError as exc:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to save uploaded job analysis: {exc}") from exc
+        logger.error("Failed to save uploaded job analysis: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể lưu kết quả phân tích. Vui lòng thử lại sau.",
+        ) from exc
 
     return CvIngestResponse(
         analysis_result_id=analysis_result.analysis_id,
@@ -888,7 +890,11 @@ def _run_uploaded_jd_analysis(
 
 
 @router.post("/ingest", response_model=CvIngestResponse)
-def ingest_cv(payload: CvIngestRequest, db: Session = Depends(get_db)) -> CvIngestResponse:
+def ingest_cv(
+    payload: CvIngestRequest,
+    actor: RequestActor = Depends(get_request_actor),
+    db: Session = Depends(get_db),
+) -> CvIngestResponse:
     return _run_analysis(
         db=db,
         cv_text=payload.cv_text,
@@ -897,7 +903,7 @@ def ingest_cv(payload: CvIngestRequest, db: Session = Depends(get_db)) -> CvInge
         timeframe_weeks=payload.timeframe_weeks,
         max_skills_per_phase=payload.max_skills_per_phase,
         cv_filename=None,
-        user_id=None,
+        user_id=actor.user_id,
         cv_id=None,
     )
 
@@ -911,35 +917,44 @@ async def ingest_cv_file(
     cv_id: int | None = Form(default=None),
     timeframe_weeks: int = Form(default=0),
     max_skills_per_phase: int = Form(default=4),
+    actor: RequestActor = Depends(get_request_actor),
     db: Session = Depends(get_db),
 ) -> CvIngestResponse:
     if not job_id and not job_url:
-        raise HTTPException(status_code=400, detail="Either job_id or job_url is required")
+        raise HTTPException(status_code=400, detail="Vui lòng chọn vị trí tuyển dụng hoặc nhập đường dẫn tin tuyển dụng.")
 
     if timeframe_weeks < 0:
-        raise HTTPException(status_code=400, detail="timeframe_weeks must be >= 0 (0 means unlimited)")
+        raise HTTPException(status_code=400, detail="Số tuần lộ trình phải lớn hơn hoặc bằng 0.")
 
     if max_skills_per_phase < 1 or max_skills_per_phase > 5:
-        raise HTTPException(status_code=400, detail="max_skills_per_phase must be between 1 and 5")
+        raise HTTPException(status_code=400, detail="Số kỹ năng mỗi giai đoạn phải từ 1 đến 5.")
 
+    bound_uid = actor.user_id if not actor.is_staff else (user_id if user_id is not None else actor.user_id)
+    file_bytes = await read_upload_limited(cv_file)
     try:
-        file_bytes = await cv_file.read()
-        cv_text = CvIngestService.extract_text_from_file(cv_file.filename or "", cv_file.content_type, file_bytes)
+        cv_text = await run_in_threadpool(
+            CvIngestService.extract_text_from_file,
+            cv_file.filename or "",
+            cv_file.content_type,
+            file_bytes,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to read CV file: {exc}") from exc
+        logger.error("Failed to read CV file: %s", exc)
+        raise HTTPException(status_code=500, detail="Không thể đọc tệp CV. Vui lòng kiểm tra lại định dạng tệp.") from exc
 
-    return _run_analysis(
-        db=db,
-        cv_text=cv_text,
-        job_id=job_id,
-        job_url=job_url,
-        timeframe_weeks=timeframe_weeks,
-        max_skills_per_phase=max_skills_per_phase,
-        cv_filename=cv_file.filename,
-        user_id=user_id,
-        cv_id=cv_id,
+    return await run_in_threadpool(
+        _run_analysis,
+        db,
+        cv_text,
+        job_id,
+        job_url,
+        timeframe_weeks,
+        max_skills_per_phase,
+        cv_file.filename,
+        bound_uid,
+        cv_id,
     )
 
 
@@ -952,10 +967,11 @@ async def scan_cv_with_uploaded_jd(
     jd_text: str | None = Form(default=None),
     timeframe_weeks: int = Form(default=0),
     max_skills_per_phase: int = Form(default=4),
+    _: RequestActor = Depends(get_request_actor),
     db: Session = Depends(get_db),
 ) -> CvIngestResponse:
     if not cv_file and not (cv_text and cv_text.strip()):
-        raise HTTPException(status_code=400, detail="Provide cv_file or cv_text")
+        raise HTTPException(status_code=400, detail="Vui lòng tải lên tệp CV hoặc nhập nội dung hồ sơ.")
 
     uploaded_jd_files = [
         item
@@ -966,64 +982,82 @@ async def scan_cv_with_uploaded_jd(
         uploaded_jd_files.insert(0, jd_file)
 
     if not uploaded_jd_files and not (jd_text and jd_text.strip()):
-        raise HTTPException(status_code=400, detail="Provide jd_file or jd_text")
+        raise HTTPException(status_code=400, detail="Vui lòng tải lên tệp mô tả công việc hoặc nhập nội dung mô tả.")
 
     if timeframe_weeks < 0:
-        raise HTTPException(status_code=400, detail="timeframe_weeks must be >= 0 (0 means unlimited)")
+        raise HTTPException(status_code=400, detail="Số tuần lộ trình phải lớn hơn hoặc bằng 0.")
 
     if max_skills_per_phase < 1 or max_skills_per_phase > 5:
-        raise HTTPException(status_code=400, detail="max_skills_per_phase must be between 1 and 5")
+        raise HTTPException(status_code=400, detail="Số kỹ năng mỗi giai đoạn phải từ 1 đến 5.")
 
-    try:
-        final_cv_text = (cv_text or "").strip()
-        if cv_file:
-            cv_bytes = await cv_file.read()
-            final_cv_text = CvIngestService.extract_text_from_file(cv_file.filename or "", cv_file.content_type, cv_bytes)
-
-        jd_text_parts: list[str] = []
-        if jd_text and jd_text.strip():
-            jd_text_parts.append(jd_text.strip())
-
-        jd_filenames: list[str] = []
-        for file_item in uploaded_jd_files:
-            jd_filenames.append(file_item.filename or "jd")
-            jd_bytes = await file_item.read()
-            extracted_jd = CvIngestService.extract_text_from_job_file(
-                file_item.filename or "",
+    cv_bytes = await read_upload_limited(cv_file) if cv_file else None
+    jd_file_blobs: list[tuple[str, str | None, bytes]] = []
+    for file_item in uploaded_jd_files:
+        jd_file_blobs.append(
+            (
+                file_item.filename or "jd",
                 file_item.content_type,
-                jd_bytes,
+                await read_upload_limited(file_item),
             )
-            jd_text_parts.append(extracted_jd)
+        )
 
-        final_jd_text = "\n\n".join(part for part in jd_text_parts if part.strip())
-        jd_filename = ", ".join(jd_filenames) if jd_filenames else None
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to read uploaded file: {exc}") from exc
+    def _extract_and_analyze() -> CvIngestResponse:
+        try:
+            final_cv_text = (cv_text or "").strip()
+            if cv_file and cv_bytes is not None:
+                final_cv_text = CvIngestService.extract_text_from_file(
+                    cv_file.filename or "", cv_file.content_type, cv_bytes
+                )
 
-    return _run_uploaded_jd_analysis(
-        db=db,
-        cv_text=final_cv_text,
-        jd_text=final_jd_text,
-        timeframe_weeks=timeframe_weeks,
-        max_skills_per_phase=max_skills_per_phase,
-        jd_filename=jd_filename,
-        cv_filename=(cv_file.filename if cv_file else None),
-    )
+            jd_text_parts: list[str] = []
+            if jd_text and jd_text.strip():
+                jd_text_parts.append(jd_text.strip())
+
+            jd_filenames: list[str] = []
+            for fname, ctype, fbytes in jd_file_blobs:
+                jd_filenames.append(fname)
+                extracted_jd = CvIngestService.extract_text_from_job_file(
+                    fname, ctype, fbytes
+                )
+                jd_text_parts.append(extracted_jd)
+
+            final_jd_text = "\n\n".join(part for part in jd_text_parts if part.strip())
+            jd_filename = ", ".join(jd_filenames) if jd_filenames else None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.error("Failed to read uploaded CV/JD file: %s", exc)
+            raise HTTPException(status_code=500, detail="Không thể đọc tệp tải lên. Vui lòng kiểm tra lại định dạng tệp.") from exc
+
+        return _run_uploaded_jd_analysis(
+            db=db,
+            cv_text=final_cv_text,
+            jd_text=final_jd_text,
+            timeframe_weeks=timeframe_weeks,
+            max_skills_per_phase=max_skills_per_phase,
+            jd_filename=jd_filename,
+            cv_filename=(cv_file.filename if cv_file else None),
+        )
+
+    return await run_in_threadpool(_extract_and_analyze)
 
 
 @router.get("/analysis-results", response_model=AnalysisHistoryResponse)
 def list_analysis_results(
-    limit: int = 20,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    _: RequestActor = Depends(require_staff),
     db: Session = Depends(get_db),
 ) -> AnalysisHistoryResponse:
-    _ensure_analysis_table()
-    normalized_limit = max(1, min(limit, 100))
     rows = (
         db.query(CvAnalysisResult)
+        .options(
+            joinedload(CvAnalysisResult.job),
+            joinedload(CvAnalysisResult.job_upload),
+        )
         .order_by(desc(CvAnalysisResult.created_at), desc(CvAnalysisResult.analysis_id))
-        .limit(normalized_limit)
+        .offset(offset)
+        .limit(limit)
         .all()
     )
 
@@ -1053,16 +1087,16 @@ def list_analysis_results(
 @router.get("/analysis-results/{analysis_id}", response_model=CvIngestResponse)
 def get_analysis_result(
     analysis_id: int,
+    _: RequestActor = Depends(require_staff),
     db: Session = Depends(get_db),
 ) -> CvIngestResponse:
-    _ensure_analysis_table()
     row = (
         db.query(CvAnalysisResult)
         .filter(CvAnalysisResult.analysis_id == analysis_id)
         .first()
     )
     if not row:
-        raise HTTPException(status_code=404, detail="Analysis result not found")
+        raise HTTPException(status_code=404, detail="Không tìm thấy kết quả phân tích.")
 
     return CvIngestResponse(
         analysis_result_id=row.analysis_id,

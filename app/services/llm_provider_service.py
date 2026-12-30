@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import random
 import re
+import threading
 import time
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -88,6 +90,34 @@ class LLMProviderService:
     MAX_NETWORK_ATTEMPTS = 3
     MAX_CREDENTIAL_SLOTS = 13
     _key_cursors: dict[str, int] = {}
+    _key_cursor_lock = threading.Lock()
+    _http_session: requests.Session | None = None
+    _http_session_lock = threading.Lock()
+    _ORIGINAL_REQUESTS_POST = requests.post
+
+    @classmethod
+    def _get_http_session(cls) -> requests.Session:
+        if cls._http_session is None:
+            with cls._http_session_lock:
+                if cls._http_session is None:
+                    session = requests.Session()
+                    adapter = requests.adapters.HTTPAdapter(
+                        pool_connections=16, pool_maxsize=32
+                    )
+                    session.mount("https://", adapter)
+                    session.mount("http://", adapter)
+                    cls._http_session = session
+        return cls._http_session
+
+    @classmethod
+    def close(cls) -> None:
+        with cls._http_session_lock:
+            if cls._http_session is not None:
+                try:
+                    cls._http_session.close()
+                except Exception:
+                    pass
+                cls._http_session = None
 
     @staticmethod
     def _unique_keys(*values: str) -> tuple[str, ...]:
@@ -309,7 +339,12 @@ class LLMProviderService:
     ) -> dict[str, Any]:
         for attempt in range(1, cls.MAX_NETWORK_ATTEMPTS + 1):
             try:
-                response = requests.post(
+                post_fn = (
+                    cls._get_http_session().post
+                    if requests.post is cls._ORIGINAL_REQUESTS_POST
+                    else requests.post
+                )
+                response = post_fn(
                     url,
                     headers={
                         "Authorization": f"Bearer {api_key}",
@@ -320,7 +355,7 @@ class LLMProviderService:
                 )
             except requests.RequestException as exc:
                 if attempt < cls.MAX_NETWORK_ATTEMPTS:
-                    time.sleep(attempt)
+                    time.sleep(attempt + random.uniform(0.05, 0.35))
                     continue
                 raise LLMProviderError(
                     provider,
@@ -387,7 +422,8 @@ class LLMProviderService:
                 error_code="missing_credentials",
             )
 
-        start = cls._key_cursors.get(provider, 0) % len(credentials)
+        with cls._key_cursor_lock:
+            start = cls._key_cursors.get(provider, 0) % len(credentials)
         for offset in range(len(credentials)):
             credential_index = (start + offset) % len(credentials)
             url, api_key = credentials[credential_index]
@@ -397,10 +433,12 @@ class LLMProviderService:
                 has_next_credential = offset + 1 < len(credentials)
                 if not has_next_credential or not cls._key_failover_worthy(exc):
                     raise
-                cls._key_cursors[provider] = (credential_index + 1) % len(credentials)
+                with cls._key_cursor_lock:
+                    cls._key_cursors[provider] = (credential_index + 1) % len(credentials)
                 continue
 
-            cls._key_cursors[provider] = credential_index
+            with cls._key_cursor_lock:
+                cls._key_cursors[provider] = credential_index
             return body
 
         raise AssertionError("unreachable")

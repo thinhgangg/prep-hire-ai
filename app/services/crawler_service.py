@@ -101,7 +101,6 @@ class JobCrawler:
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument("--disable-gpu")
         options.add_argument("--blink-settings=imagesEnabled=false")
-        options.add_argument("--ignore-certificate-errors")
         options.add_argument("--disable-blink-features=AutomationControlled")
         options.add_argument("--disable-web-resources")
         options.add_argument("--disable-sync")
@@ -145,11 +144,18 @@ class JobCrawler:
 
     @staticmethod
     def is_topdev_detail_url(url: str) -> bool:
-        parsed = urlparse(url)
-        hostname = parsed.netloc.lower()
-        path = parsed.path.lower()
-        if "topdev.vn" not in hostname:
+        try:
+            parsed = urlparse((url or "").strip())
+        except ValueError:
             return False
+        if parsed.scheme.lower() != "https":
+            return False
+        if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+            return False
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        if hostname != "topdev.vn" and not hostname.endswith(".topdev.vn"):
+            return False
+        path = (parsed.path or "").lower()
         return "/detail-jobs/" in path or "/viec-lam/" in path
 
     @staticmethod

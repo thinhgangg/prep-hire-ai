@@ -2,8 +2,7 @@ import os
 import sys
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
+from sqlalchemy import create_engine, pool
 
 from alembic import context
 
@@ -17,7 +16,8 @@ from app.core.config import settings
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+_migration_url = (getattr(settings, "DIRECT_URL", "") or "").strip() or settings.DATABASE_URL
+config.set_main_option("sqlalchemy.url", _migration_url.replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 if config.config_file_name is not None:
@@ -28,7 +28,7 @@ target_metadata = Base.metadata #
 
 # (Giữ nguyên các phần còn lại bên dưới của bạn)
 def run_migrations_offline() -> None:
-    url = settings.DATABASE_URL
+    url = _migration_url
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -40,9 +40,8 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 def run_migrations_online() -> None:
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
+    connectable = create_engine(
+        _migration_url,
         poolclass=pool.NullPool,
     )
 
