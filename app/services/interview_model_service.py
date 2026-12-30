@@ -179,6 +179,8 @@ REFUSAL_PHRASES = (
     "chưa tiếp cận",
     "chưa từng làm",
     "chưa làm qua",
+    "chưa có kinh nghiệm",
+    "không có kinh nghiệm",
     "chưa có kinh nghiệm về",
     "không trả lời được",
     "chưa trả lời được",

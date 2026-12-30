@@ -171,10 +171,22 @@ class LLMProviderService:
 
     @staticmethod
     def _key_failover_worthy(error: LLMProviderError) -> bool:
-        return (
+        if (
             error.quota_exhausted
             or error.error_code == "generation_failed"
             or error.status_code in {401, 402, 403, 429}
+        ):
+            return True
+        detail = str(error).lower()
+        return any(
+            marker in detail
+            for marker in (
+                "organization has been restricted",
+                "account has been suspended",
+                "account deactivated",
+                "invalid api key",
+                "incorrect api key",
+            )
         )
 
     @staticmethod

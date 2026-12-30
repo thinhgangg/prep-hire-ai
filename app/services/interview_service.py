@@ -205,38 +205,153 @@ class AdaptiveQuestionEngine:
         )
 
     @staticmethod
+    def _normalize_question_key(text: str) -> str:
+        return re.sub(r"\s+", " ", (text or "").strip()).casefold()
+
+    @staticmethod
+    def _extract_skill_names(profile: dict[str, Any], key: str) -> list[str]:
+        names: list[str] = []
+        for item in profile.get(key) or []:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+            else:
+                name = str(item or "").strip()
+            if name and name.casefold() not in {n.casefold() for n in names}:
+                names.append(name)
+        return names
+
+    @classmethod
     def fallback_question(
+        cls,
         stage: str,
         criterion: str,
         language: str,
         cv_profile: dict[str, Any],
         job_profile: dict[str, Any],
+        history: list[dict[str, Any]] | None = None,
+        turn_index: int = 0,
     ) -> tuple[str, str]:
-        cv_skills = cv_profile.get("cv_skills") or []
-        job_skills = job_profile.get("job_skills") or []
-        cv_skill = str(cv_skills[0].get("name")) if cv_skills else "một công nghệ trong CV"
-        job_skill = str(job_skills[0].get("name")) if job_skills else "một yêu cầu chính của vị trí"
+        asked_keys = {
+            cls._normalize_question_key(str(item.get("question") or ""))
+            for item in (history or [])
+            if str(item.get("question") or "").strip()
+        }
+        cv_skills = cls._extract_skill_names(cv_profile, "cv_skills")
+        job_skills = cls._extract_skill_names(job_profile, "job_skills")
+        cv_a = cv_skills[0] if cv_skills else ("một công nghệ trong CV" if language == "vi" else "a technology on your CV")
+        cv_b = cv_skills[1] if len(cv_skills) > 1 else cv_a
+        cv_c = cv_skills[2] if len(cv_skills) > 2 else cv_b
+        job_a = job_skills[0] if job_skills else ("một yêu cầu chính của vị trí" if language == "vi" else "a core role requirement")
+        job_b = job_skills[1] if len(job_skills) > 1 else job_a
+        job_c = job_skills[2] if len(job_skills) > 2 else job_b
+
         if language == "vi":
-            questions = {
-                "introduction": "Bạn hãy giới thiệu ngắn gọn về kinh nghiệm phù hợp nhất với vị trí này.",
-                "cv_evidence": f"Hãy mô tả một dự án bạn trực tiếp sử dụng {cv_skill}, vai trò của bạn và kết quả đo lường được.",
-                "technical": f"Với {job_skill}, bạn sẽ cân nhắc những lựa chọn kỹ thuật và đánh đổi quan trọng nào?",
-                "problem_solving": f"Nếu hệ thống dùng {job_skill} gặp lỗi trên production, bạn sẽ điều tra và xử lý theo trình tự nào?",
-                "behavioral": "Hãy kể về một lần yêu cầu dự án thay đổi đáng kể và cách bạn thích nghi.",
-                "closing": "Bạn muốn bổ sung bằng chứng nào khác để thể hiện mức độ sẵn sàng cho vị trí này?",
-                "follow_up": "Câu trả lời vừa rồi còn ngắn; bạn có thể nêu tình huống cụ thể, hành động và kết quả không?",
+            pools: dict[str, list[str]] = {
+                "introduction": [
+                    "Bạn hãy giới thiệu ngắn gọn về kinh nghiệm phù hợp nhất với vị trí này.",
+                    "Điều gì khiến bạn quan tâm đến vị trí này và dự án nào thể hiện rõ nhất năng lực của bạn?",
+                    "Hãy chia sẻ một bài toán kỹ thuật bạn tâm đắc nhất gần đây và vai trò cụ thể của bạn.",
+                ],
+                "cv_evidence": [
+                    f"Hãy mô tả một dự án bạn trực tiếp sử dụng {cv_a}, vai trò của bạn và kết quả đo lường được.",
+                    f"Trong dự án có dùng {cv_b}, phần khó nhất bạn đã tự tay xử lý là gì và bạn kiểm chứng kết quả ra sao?",
+                    f"Hãy kể về một tính năng cụ thể bạn xây dựng với {cv_c} và tác động thực tế của nó đối với người dùng hoặc đội ngũ.",
+                    "Hãy chọn một dự án trong CV mà bạn phải tối ưu hiệu năng hoặc độ ổn định, nêu rõ cách làm và số liệu trước/sau.",
+                ],
+                "technical": [
+                    f"Với {job_a}, bạn sẽ cân nhắc những lựa chọn kỹ thuật và đánh đổi quan trọng nào?",
+                    f"Khi triển khai {job_b} trong hệ thống thực tế, bạn thường phòng tránh những lỗi hoặc nút thắt nào?",
+                    f"Hãy giải thích cơ chế hoạt động cốt lõi của {job_c} và khi nào không nên áp dụng nó.",
+                    "Bạn thiết kế cấu trúc mã nguồn và chiến lược kiểm thử (unit/integration test) như thế nào để dễ bảo trì?",
+                ],
+                "problem_solving": [
+                    f"Nếu hệ thống dùng {job_a} gặp lỗi trên production, bạn sẽ điều tra và xử lý theo trình tự nào?",
+                    f"Khi tính năng liên quan đến {job_b} đột ngột chậm gấp 5 lần dưới tải cao, bạn sẽ khoanh vùng nguyên nhân và khắc phục ra sao?",
+                    f"Giả sử dữ liệu đầu vào hoặc dịch vụ phụ thuộc của {job_c} không ổn định, bạn sẽ thiết kế cơ chế xử lý lỗi như thế nào?",
+                    "Hãy kể về một lỗi khó tái hiện mà bạn từng xử lý: bạn đã đặt giả thuyết, kiểm chứng và ngăn tái diễn ra sao?",
+                ],
+                "behavioral": [
+                    "Hãy kể về một lần yêu cầu dự án thay đổi đáng kể và cách bạn thích nghi.",
+                    "Hãy chia sẻ một tình huống bạn bất đồng quan điểm kỹ thuật với đồng đội và cách hai bên đi đến thống nhất.",
+                    "Bạn từng phải học nhanh một công nghệ mới để kịp tiến độ chưa? Hãy nêu cách bạn tiếp cận và kết quả đạt được.",
+                ],
+                "closing": [
+                    "Bạn muốn bổ sung bằng chứng nào khác để thể hiện mức độ sẵn sàng cho vị trí này?",
+                    "Trong 3 tháng đầu nhận việc, bạn dự kiến ưu tiên những việc gì để tạo giá trị sớm nhất cho đội ngũ?",
+                ],
+                "follow_up": [
+                    "Câu trả lời vừa rồi còn ngắn; bạn có thể nêu tình huống cụ thể, hành động của bạn và kết quả đạt được không?",
+                    "Bạn có thể đi sâu hơn vào lý do lựa chọn giải pháp đó và một bài học rút ra sau khi triển khai không?",
+                    "Nếu làm lại phần đó ngay hôm nay, bạn sẽ cải thiện điểm nào đầu tiên để hệ thống tốt hơn?",
+                ],
             }
+            criterion_labels_vi = {
+                "communication": "kỹ năng giao tiếp và trình bày rõ ràng, có cấu trúc",
+                "experience_evidence": "bằng chứng dự án thực tế, vai trò cá nhân và kết quả cụ thể",
+                "technical_knowledge": "độ chính xác kiến thức chuyên môn và phân tích đánh đổi kỹ thuật",
+                "problem_solving": "quy trình khoanh vùng, phân tích nguyên nhân gốc và xử lý vấn đề",
+                "learning_adaptability": "khả năng thích nghi, phối hợp nhóm và rút kinh nghiệm thực tế",
+                "overall_readiness": "mức độ sẵn sàng đảm nhận công việc và phù hợp với vị trí",
+                "role_relevance": "mức độ bám sát yêu cầu cốt lõi của vị trí tuyển dụng",
+            }
+            expected_signal = (
+                f"Bằng chứng cụ thể thể hiện {criterion_labels_vi.get(criterion, 'năng lực phù hợp với vị trí')}."
+            )
         else:
-            questions = {
-                "introduction": "Please briefly introduce the experience most relevant to this role.",
-                "cv_evidence": f"Describe a project where you directly used {cv_skill}, your role, and a measurable result.",
-                "technical": f"What technical choices and trade-offs would you consider when using {job_skill}?",
-                "problem_solving": f"If a production system using {job_skill} failed, how would you investigate and resolve it?",
-                "behavioral": "Describe a significant project requirement change and how you adapted to it.",
-                "closing": "What additional evidence would you like to share about your readiness for this role?",
-                "follow_up": "Your previous answer was brief. Could you give a concrete situation, your actions, and the outcome?",
+            pools = {
+                "introduction": [
+                    "Please briefly introduce the experience most relevant to this role.",
+                    "What interests you about this role, and which project best represents your strengths?",
+                    "Share a recent technical challenge you enjoyed working on and your specific ownership.",
+                ],
+                "cv_evidence": [
+                    f"Describe a project where you directly used {cv_a}, your role, and a measurable result.",
+                    f"In a project involving {cv_b}, what was the hardest part you implemented and how did you verify it?",
+                    f"Walk me through a concrete feature you built using {cv_c} and its impact on users or your team.",
+                    "Pick a project from your CV where you improved performance or reliability, including before/after metrics.",
+                ],
+                "technical": [
+                    f"What technical choices and trade-offs would you consider when using {job_a}?",
+                    f"When shipping {job_b} in production, which pitfalls or bottlenecks do you watch for first?",
+                    f"Explain how {job_c} works under the hood and when it is not the right tool.",
+                    "How do you structure code and automated tests to keep a growing project maintainable?",
+                ],
+                "problem_solving": [
+                    f"If a production system using {job_a} failed, how would you investigate and resolve it?",
+                    f"If a feature relying on {job_b} suddenly became 5x slower under load, how would you isolate and fix it?",
+                    f"Suppose inputs or a dependency used by {job_c} become unreliable; how would you handle failures gracefully?",
+                    "Describe a hard-to-reproduce bug you resolved: your hypotheses, checks, fix, and prevention step.",
+                ],
+                "behavioral": [
+                    "Describe a significant project requirement change and how you adapted to it.",
+                    "Tell me about a time you disagreed with a teammate on a technical decision and how you resolved it.",
+                    "Describe a time you had to learn an unfamiliar technology quickly to meet a deadline.",
+                ],
+                "closing": [
+                    "What additional evidence would you like to share about your readiness for this role?",
+                    "In your first 90 days in this role, what would you prioritize to deliver impact quickly?",
+                ],
+                "follow_up": [
+                    "Your previous answer was brief. Could you give a concrete situation, your actions, and the outcome?",
+                    "Could you dive deeper into why you chose that approach and what lesson you took away?",
+                    "If you were to revisit that implementation today, what is the first improvement you would make?",
+                ],
             }
-        return questions.get(stage, questions["technical"]), f"Observable evidence for {criterion.replace('_', ' ')}."
+            expected_signal = f"Observable evidence for {criterion.replace('_', ' ')}."
+
+        # Try unused questions from target stage first, then unused from other stages so duplicates never happen
+        ordered_candidates = list(pools.get(stage, pools["technical"]))
+        if ordered_candidates and turn_index > 0:
+            shift = turn_index % len(ordered_candidates)
+            ordered_candidates = ordered_candidates[shift:] + ordered_candidates[:shift]
+        for fallback_stage in ("cv_evidence", "technical", "problem_solving", "behavioral", "follow_up", "introduction", "closing"):
+            if fallback_stage != stage:
+                ordered_candidates.extend(pools[fallback_stage])
+
+        for candidate in ordered_candidates:
+            if cls._normalize_question_key(candidate) not in asked_keys:
+                return candidate, expected_signal
+        return ordered_candidates[0], expected_signal
 
     @classmethod
     def generate(
@@ -272,66 +387,98 @@ class AdaptiveQuestionEngine:
         started_at = time.perf_counter()
         data: dict[str, Any] | None = None
 
-        selected_identity = provider or model_name or "groq"
+        asked_keys = {
+            cls._normalize_question_key(str(item.get("question") or ""))
+            for item in (history or [])
+            if str(item.get("question") or "").strip()
+        }
         selected_model = model_name
         selected_provider = provider
         if allow_external_ai and settings.CV_AI_ENRICHMENT_ENABLED:
-            try:
-                response: LLMJsonResult | None = None
-                correction = ""
-                for attempt in range(1, cls.JSON_MAX_ATTEMPTS + 1):
-                    effective_prompt = prompt + correction
-                    try:
-                        response = LLMProviderService.generate_json(
-                            selected_identity,
-                            effective_prompt,
-                            operation="question_generation",
-                            max_output_tokens=1024,
-                            temperature=0.3,
-                        )
-                        prompt_hash = hashlib.sha256(
-                            effective_prompt.encode("utf-8")
-                        ).hexdigest()
-                    except LLMProviderError as exc:
-                        if exc.error_code != "invalid_json" or attempt >= cls.JSON_MAX_ATTEMPTS:
-                            raise
-                        correction = (
-                            "\nYour previous response was not valid JSON. Return exactly one "
-                            "complete JSON object matching every requested output field. "
-                            "Do not use markdown or explanatory text."
-                        )
-                        continue
+            if provider or model_name or strict_external_ai:
+                candidate_identities = [provider or model_name or "groq"]
+            else:
+                configured = [
+                    spec.provider
+                    for spec in LLMProviderService.pool_specs()
+                    if LLMProviderService.is_configured(spec)
+                ]
+                if configured:
+                    offset = turn_index % len(configured)
+                    candidate_identities = configured[offset:] + configured[:offset]
+                else:
+                    candidate_identities = ["groq"]
 
-                    candidate_data = response.data
-                    candidate_question = str(
-                        candidate_data.get("question") or ""
-                    ).strip()
-                    if candidate_question and len(candidate_question) <= 1200:
-                        data = candidate_data
-                        selected_model = response.model
-                        selected_provider = response.provider
-                        break
-                    if attempt >= cls.JSON_MAX_ATTEMPTS:
-                        if strict_external_ai:
-                            raise LLMProviderError(
-                                response.provider,
-                                f"{response.provider} did not generate a valid question "
-                                f"after {cls.JSON_MAX_ATTEMPTS} attempts",
-                                error_code="invalid_content",
+            for identity in candidate_identities:
+                try:
+                    response: LLMJsonResult | None = None
+                    correction = ""
+                    for attempt in range(1, cls.JSON_MAX_ATTEMPTS + 1):
+                        effective_prompt = prompt + correction
+                        try:
+                            response = LLMProviderService.generate_json(
+                                identity,
+                                effective_prompt,
+                                operation="question_generation",
+                                max_output_tokens=1024,
+                                temperature=0.3,
                             )
+                            prompt_hash = hashlib.sha256(
+                                effective_prompt.encode("utf-8")
+                            ).hexdigest()
+                        except LLMProviderError as exc:
+                            if exc.error_code != "invalid_json" or attempt >= cls.JSON_MAX_ATTEMPTS:
+                                raise
+                            correction = (
+                                "\nYour previous response was not valid JSON. Return exactly one "
+                                "complete JSON object matching every requested output field. "
+                                "Do not use markdown or explanatory text."
+                            )
+                            continue
+
+                        candidate_data = response.data
+                        candidate_question = str(
+                            candidate_data.get("question") or ""
+                        ).strip()
+                        if (
+                            candidate_question
+                            and len(candidate_question) <= 1200
+                            and cls._normalize_question_key(candidate_question) not in asked_keys
+                        ):
+                            data = candidate_data
+                            selected_model = response.model
+                            selected_provider = response.provider
+                            break
+                        if attempt >= cls.JSON_MAX_ATTEMPTS:
+                            if strict_external_ai:
+                                raise LLMProviderError(
+                                    response.provider,
+                                    f"{response.provider} did not generate a valid question "
+                                    f"after {cls.JSON_MAX_ATTEMPTS} attempts",
+                                    error_code="invalid_content",
+                                )
+                            break
+                        if candidate_question and cls._normalize_question_key(candidate_question) in asked_keys:
+                            correction = (
+                                "\nYour previous question repeated an earlier question in recent_history. "
+                                "Generate a completely different, non-redundant question for this stage. "
+                                "Return valid JSON only."
+                            )
+                        else:
+                            correction = (
+                                "\nYour previous JSON object had a missing, empty, or oversized "
+                                "question field. Return exactly one complete JSON object with a "
+                                "non-empty question of at most 1200 characters and every requested "
+                                "output field. Do not use markdown or explanatory text."
+                            )
+                    if data:
                         break
-                    correction = (
-                        "\nYour previous JSON object had a missing, empty, or oversized "
-                        "question field. Return exactly one complete JSON object with a "
-                        "non-empty question of at most 1200 characters and every requested "
-                        "output field. Do not use markdown or explanatory text."
-                    )
-                if response is None:
-                    raise RuntimeError("Question generator returned no response")
-            except Exception as exc:
-                if strict_external_ai:
-                    raise
-                print(f"--- INTERVIEW QUESTION AI ERROR: {exc} ---")
+                    if response is None:
+                        raise RuntimeError("Question generator returned no response")
+                except Exception as exc:
+                    if strict_external_ai:
+                        raise
+                    print(f"--- INTERVIEW QUESTION AI ERROR ({identity}): {exc} ---")
 
         latency_ms = max(0, round((time.perf_counter() - started_at) * 1000))
         if data:
@@ -390,7 +537,15 @@ class AdaptiveQuestionEngine:
                     applicable, contradiction_rules,
                 )
 
-        question, expected_signal = cls.fallback_question(stage, criterion, language, cv_profile, job_profile)
+        question, expected_signal = cls.fallback_question(
+            stage,
+            criterion,
+            language,
+            cv_profile,
+            job_profile,
+            history=history,
+            turn_index=turn_index,
+        )
         return GeneratedQuestion(
             stage,
             criterion,
@@ -517,7 +672,11 @@ class AdaptiveQuestionEngine:
 
         successful: list[tuple[GeneratedQuestion, dict[str, Any]]] = []
         attempts: list[dict[str, Any]] = []
-        seen_questions: set[str] = set()
+        seen_questions: set[str] = {
+            cls._normalize_question_key(str(item.get("question") or ""))
+            for item in (history or [])
+            if str(item.get("question") or "").strip()
+        }
 
         def generate_one(spec: LLMProviderSpec, slot: int) -> GeneratedQuestion:
             return cls.generate(
@@ -559,7 +718,7 @@ class AdaptiveQuestionEngine:
                     try:
                         generated = futures[spec.provider].result()
                         payload = cls._candidate_payload(generated)
-                        normalized = generated.question.strip().casefold()
+                        normalized = cls._normalize_question_key(generated.question)
                         if normalized in seen_questions:
                             payload["status"] = "duplicate"
                             attempts.append(payload)
@@ -706,7 +865,7 @@ class InterviewSessionService:
                 history,
                 session.allow_external_ai,
             )
-            payload = AdaptiveQuestionEngine._candidate_payload(generated)
+            payload = AdaptiveQuestionEngine._candidate_payload(generated, generated.source)
             payload["selected"] = True
             selection = QuestionSelection(
                 selected=generated,

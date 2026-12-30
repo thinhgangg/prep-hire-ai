@@ -33,6 +33,10 @@ services:
         sync: false
       - key: GROQ_MODEL
         value: openai/gpt-oss-120b
+      - key: OPENTYPHOON_API_KEY
+        sync: false
+      - key: OPENTYPHOON_MODEL
+        value: typhoon-v2.5-30b-a3b-instruct
       - key: CV_AI_ENRICHMENT_ENABLED
         value: "true"
       - key: INTERVIEW_MULTI_PROVIDER_ENABLED

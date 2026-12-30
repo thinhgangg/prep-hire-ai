@@ -382,5 +382,28 @@ class LLMProviderServiceTests(unittest.TestCase):
         used_keys = [call.args[2] for call in post_json.call_args_list]
         self.assertEqual(used_keys, ["primary", "backup", "backup"])
 
+    @patch.object(LLMProviderService, "_post_json")
+    def test_generic_pool_switches_on_restricted_organization_error(self, post_json) -> None:
+        restricted = LLMProviderError(
+            "groq",
+            "groq API error: Organization has been restricted.",
+            status_code=400,
+            error_code="http_error",
+        )
+        success = {"ok": True}
+        credentials = (
+            ("https://example.test", "restricted-key"),
+            ("https://example.test", "healthy-key"),
+        )
+        post_json.side_effect = [restricted, success]
+
+        result = LLMProviderService._post_json_with_credential_pool(
+            "groq", credentials, {"model": "example"}
+        )
+
+        self.assertEqual(result, success)
+        used_keys = [call.args[2] for call in post_json.call_args_list]
+        self.assertEqual(used_keys, ["restricted-key", "healthy-key"])
+
 if __name__ == "__main__":
     unittest.main()

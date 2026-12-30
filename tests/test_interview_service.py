@@ -507,6 +507,62 @@ class InterviewSessionServiceTests(unittest.TestCase):
         self.assertEqual(off_topic_scores["expected_signal_coverage"], 1.0)
         self.assertLessEqual(off_topic_scores["clarity_conciseness"], 1.2)
 
+    def test_eight_question_fallback_has_no_duplicate_questions(self) -> None:
+        cv_profile = {
+            **CV_PROFILE,
+            "cv_skills": [
+                {"name": "SQL", "proficiency": 0.7, "years_of_experience": 1},
+                {"name": "Python", "proficiency": 0.7, "years_of_experience": 1},
+                {"name": "JavaScript", "proficiency": 0.7, "years_of_experience": 1},
+            ],
+        }
+        job_profile = {
+            **JOB_PROFILE,
+            "job_skills": [
+                {"name": "UX", "importance": 0.8, "required_proficiency": 0.7},
+                {"name": "Tailwind", "importance": 0.8, "required_proficiency": 0.7},
+                {"name": "React", "importance": 0.8, "required_proficiency": 0.7},
+            ],
+        }
+        history: list[dict] = []
+        questions: list[str] = []
+        for turn_idx in range(8):
+            generated = AdaptiveQuestionEngine.generate(
+                turn_index=turn_idx,
+                max_questions=8,
+                language="vi",
+                cv_text="SQL, Python, JavaScript developer.",
+                jd_text="Frontend Developer with UX, Tailwind, React.",
+                cv_profile=cv_profile,
+                job_profile=job_profile,
+                history=history,
+                allow_external_ai=False,
+            )
+            self.assertNotIn("Observable evidence for", generated.expected_signal)
+            questions.append(generated.question)
+            history.append(
+                {
+                    "stage": generated.stage,
+                    "criterion": generated.criterion,
+                    "question": generated.question,
+                    "answer": "Tôi đã triển khai tính năng và kiểm thử đầy đủ trong dự án thực tế tại trường với kết quả ổn định.",
+                }
+            )
+        self.assertEqual(len(set(questions)), 8, f"Duplicate questions found: {questions}")
+
+    def test_score_answer_rejects_no_experience_refusal(self) -> None:
+        from app.services.interview_model_service import InterviewModelService
+
+        scores, ver = InterviewModelService.score_answer(
+            "JD: Frontend Developer",
+            "Nếu hệ thống dùng UX gặp lỗi trên production, bạn sẽ điều tra và xử lý theo trình tự nào?",
+            "Cái này là tôi cũng chưa có kinh nghiệm trong việc là thiết kế nữa.",
+            "problem_solving",
+            "problem_solving",
+        )
+        self.assertEqual(ver, "non_answer_fallback")
+        self.assertTrue(all(v == 1.0 for v in scores.values()))
+
 
 if __name__ == "__main__":
     unittest.main()
