@@ -322,6 +322,64 @@ class InterviewAuthGazeReviewApiTests(unittest.TestCase):
         )
         self.assertEqual(tamper.status_code, 409)
 
+    def test_completed_empty_stub_gaze_report_can_be_recovered_once(self) -> None:
+        owner_headers = self._gateway_headers(10, "CANDIDATE")
+        empty_stub = {
+            "total_frames": 0,
+            "face_frames": 0,
+            "duration_sec": 0.0,
+            "camera_active": False,
+            "gaze_events": [],
+            "gaze_timeline": [],
+        }
+        stub_res = self._req(
+            "PUT",
+            "/api/v1/interview/sessions/sess-owner-10/gaze",
+            headers=owner_headers,
+            json=empty_stub,
+        )
+        self.assertEqual(stub_res.status_code, 200, stub_res.text)
+
+        real_payload = {
+            "total_frames": 150,
+            "face_frames": 126,
+            "duration_sec": 45.0,
+            "camera_active": True,
+            "face_presence_pct": 84.0,
+            "gaze_center_pct": 77.5,
+            "gaze_away_pct": 6.5,
+            "gaze_events": [
+                {
+                    "event_id": "ev_01_10s",
+                    "timestamp": "00:10",
+                    "direction": "NHIN TRAI",
+                    "duration": 3.0,
+                    "behavior": "SIDE_OR_DOWN",
+                    "penalty": 5.0,
+                }
+            ],
+            "gaze_timeline": [],
+            "integrity_score": 52.1,
+            "integrity_rank": "LOW",
+        }
+        recovered = self._req(
+            "PUT",
+            "/api/v1/interview/sessions/sess-owner-10/gaze",
+            headers=owner_headers,
+            json=real_payload,
+        )
+        self.assertEqual(recovered.status_code, 200, recovered.text)
+        self.assertTrue(recovered.json()["camera_active"])
+        self.assertEqual(recovered.json()["face_frames"], 126)
+
+        tamper_after = self._req(
+            "PUT",
+            "/api/v1/interview/sessions/sess-owner-10/gaze",
+            headers=owner_headers,
+            json={**real_payload, "integrity_score": 100.0, "integrity_rank": "HIGH"},
+        )
+        self.assertEqual(tamper_after.status_code, 409)
+
     def test_job_report_handles_turn_answer_scores_and_hr_ownership(self) -> None:
         db = self.SessionLocal()
         now = datetime.now(timezone.utc)

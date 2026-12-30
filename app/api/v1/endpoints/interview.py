@@ -869,7 +869,25 @@ def upsert_session_gaze_report(
             .filter(InterviewGazeReport.session_id == session_id)
             .first()
         )
-        if report is not None and not actor.is_staff and session.status == "completed":
+        existing_is_empty_stub = (
+            report is not None
+            and not bool(report.camera_active)
+            and int(report.total_frames or 0) == 0
+            and int(report.face_frames or 0) == 0
+            and not (report.gaze_events_json or [])
+        )
+        incoming_has_data = (
+            bool(payload.camera_active)
+            or int(payload.total_frames or 0) > 0
+            or int(payload.face_frames or 0) > 0
+            or bool(sanitized_events)
+        )
+        if (
+            report is not None
+            and not actor.is_staff
+            and session.status == "completed"
+            and not (existing_is_empty_stub and incoming_has_data)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Báo cáo hướng nhìn của phiên đã hoàn thành không thể ghi đè.",
