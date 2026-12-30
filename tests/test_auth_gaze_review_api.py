@@ -521,3 +521,58 @@ class InterviewAuthGazeReviewApiTests(unittest.TestCase):
         self.assertIsNone(events[1]["clip_path"])
         self.assertEqual(events[1]["snapshot"], "data:image/jpeg;base64,LEGACY_FALLBACK_OK")
 
+    def test_cross_user_gaze_and_hr_cross_job_review_blocked(self) -> None:
+        db = self.SessionLocal()
+        now = datetime.now(timezone.utc)
+        company = Company(company_id=2, name="Other Corp", location="HCM")
+        job = Job(
+            job_id=60,
+            company_company_id=2,
+            title="Frontend Engineer",
+            level=JobLevel.junior,
+            location="HCM",
+            currency=Currency.VND,
+            description_raw="Build React interfaces.",
+            description_clean="Build React interfaces.",
+            source_url="https://example.com/jobs/60",
+            source_site="prephire_hr",
+            status=JobStatus.active,
+            created_by_user_id=77,
+            scraped_at=now,
+        )
+        db.add_all([company, job])
+        sess = db.query(InterviewSession).filter(InterviewSession.session_id == "sess-owner-10").first()
+        sess.source_job_id = 60
+        db.commit()
+        db.close()
+
+        other_candidate = self._gateway_headers(20, "CANDIDATE")
+        other_hr = self._gateway_headers(88, "HR")
+        owner_hr = self._gateway_headers(77, "HR")
+
+        # Candidate B cannot read Candidate A's session, gaze report, or HR review
+        self.assertEqual(
+            self._req("GET", "/api/v1/interview/sessions/sess-owner-10", headers=other_candidate).status_code,
+            403,
+        )
+        self.assertEqual(
+            self._req("GET", "/api/v1/interview/sessions/sess-owner-10/gaze", headers=other_candidate).status_code,
+            403,
+        )
+        self.assertEqual(
+            self._req("GET", "/api/v1/interview/sessions/sess-owner-10/review", headers=other_candidate).status_code,
+            403,
+        )
+
+        # HR who does not own job 60 cannot read GET /review
+        self.assertEqual(
+            self._req("GET", "/api/v1/interview/sessions/sess-owner-10/review", headers=other_hr).status_code,
+            403,
+        )
+
+        # HR who owns job 60 can read GET /review
+        self.assertEqual(
+            self._req("GET", "/api/v1/interview/sessions/sess-owner-10/review", headers=owner_hr).status_code,
+            200,
+        )
+

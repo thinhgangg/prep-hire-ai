@@ -958,12 +958,13 @@ def get_session_gaze_report(
 @router.get("/sessions/{session_id}/review", response_model=InterviewReviewResponse)
 def get_session_review(
     session_id: str,
-    _: RequestActor = Depends(require_staff),
+    actor: RequestActor = Depends(require_staff),
     db: Session = Depends(get_db),
 ) -> InterviewReviewResponse:
     session = InterviewSessionService.get(db, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Không tìm thấy phiên phỏng vấn.")
+    _assert_hr_session_job_access(db, session, actor)
     review = (
         db.query(InterviewReview)
         .filter(InterviewReview.session_id == session_id)
