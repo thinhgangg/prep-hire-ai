@@ -566,7 +566,7 @@ async def create_interview_session_from_cv_file(
     cv_file: UploadFile = File(..., description="CV: PDF, DOCX, TXT, or MD"),
     jd_text: str = Form(..., min_length=30),
     language: str = Form(default="vi"),
-    max_questions: int = Form(default=8, ge=5, le=15),
+    max_questions: int = Form(default=8, ge=1, le=20),
     allow_external_ai: bool = Form(default=True),
     research_consent: bool = Form(default=False),
     actor: RequestActor = Depends(get_request_actor),

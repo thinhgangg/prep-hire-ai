@@ -29,7 +29,7 @@ class InterviewContextResponse(BaseModel):
 class InterviewSessionCreateRequest(InterviewContextRequest):
     user_id: int | None = Field(default=None, ge=1)
     language: str = "vi"
-    max_questions: int = Field(default=8, ge=5, le=15)
+    max_questions: int = Field(default=8, ge=1, le=20)
     research_consent: bool = False
 
     @field_validator("language")
@@ -46,7 +46,7 @@ class SyntheticInterviewSessionCreateRequest(BaseModel):
     role: str | None = Field(default=None, pattern="^(backend|frontend|data|devops|qa|mobile)$")
     level: str | None = Field(default=None, pattern="^(intern|junior|middle|senior)$")
     language: str = Field(default="vi", pattern="^(vi|en)$")
-    max_questions: int = Field(default=5, ge=5, le=15)
+    max_questions: int = Field(default=5, ge=1, le=20)
     allow_external_ai: bool = False
 
 
@@ -54,7 +54,7 @@ class StoredInterviewSessionCreateRequest(BaseModel):
     cv_id: int = Field(..., ge=1)
     job_id: int = Field(..., ge=1)
     language: str = Field(default="vi", pattern="^(vi|en)$")
-    max_questions: int = Field(default=8, ge=5, le=15)
+    max_questions: int = Field(default=8, ge=1, le=20)
     allow_external_ai: bool = True
     user_id: int | None = Field(default=None)
 

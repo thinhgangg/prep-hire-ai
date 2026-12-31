@@ -70,7 +70,7 @@ class JobCreateRequest(BaseModel):
     skills_qualifications: Optional[str] = None
     benefits: Optional[str] = None
     status: str = Field(default="active")
-    interview_max_questions: int = Field(default=8, ge=5, le=15)
+    interview_max_questions: int = Field(default=8, ge=1, le=20)
     interview_time_limit_sec: int = Field(default=120, ge=30, le=600)
     gaze_tracking_enabled: bool = True
     max_attempts: int = Field(default=0, ge=0, le=20)
@@ -90,7 +90,7 @@ class JobUpdateRequest(BaseModel):
     skills_qualifications: Optional[str] = None
     benefits: Optional[str] = None
     status: Optional[str] = None
-    interview_max_questions: Optional[int] = Field(default=None, ge=5, le=15)
+    interview_max_questions: Optional[int] = Field(default=None, ge=1, le=20)
     interview_time_limit_sec: Optional[int] = Field(default=None, ge=30, le=600)
     gaze_tracking_enabled: Optional[bool] = None
     max_attempts: Optional[int] = Field(default=None, ge=0, le=20)
@@ -454,7 +454,7 @@ async def upload_job_file(
         scraped_at=now,
         status=_parse_enum(JobStatus, status_value, default=JobStatus.active),
         created_by_user_id=actor.user_id,
-        interview_max_questions=max(5, min(15, interview_max_questions)),
+        interview_max_questions=max(1, min(20, interview_max_questions)),
         interview_time_limit_sec=max(30, min(600, interview_time_limit_sec)),
         gaze_tracking_enabled=bool(gaze_tracking_enabled),
         max_attempts=max(0, min(20, max_attempts)),
